@@ -5,6 +5,7 @@
 import { GROUP_RPC, WORKSPACE_RPC } from './groups';
 import { TASK_RPC } from './delegation';
 import { VIEW_RPC, VIEW_WIRE } from './remote-view';
+import { SESSION_RPC } from './session';
 
 export const RPC = {
   hello: 'hello',
@@ -13,6 +14,7 @@ export const RPC = {
   workspace: WORKSPACE_RPC,
   task: TASK_RPC,
   view: VIEW_RPC,
+  session: SESSION_RPC,
 } as const;
 
 /**
@@ -74,6 +76,10 @@ METHOD_REQUIRED_MINOR[RPC.task.steer] = 12;
 // 1.14.0（验收继续）：task.continue 为 minor-14 方法——1.13 节点调它得到
 // unsupported_method{requiredMinor:14} 可读降级；既有 task 方法门槛不变。
 METHOD_REQUIRED_MINOR[RPC.task.continue] = 14;
+// 1.15.0：session.* 三方法 minor-15——低版本调用方由分发守卫回 unsupported_method。
+METHOD_REQUIRED_MINOR[RPC.session.send] = 15;
+METHOD_REQUIRED_MINOR[RPC.session.stop] = 15;
+METHOD_REQUIRED_MINOR[RPC.session.events] = 15;
 
 export type RpcMethodName =
   | 'hello'
@@ -81,7 +87,8 @@ export type RpcMethodName =
   | (typeof GROUP_RPC)[keyof typeof GROUP_RPC]
   | (typeof WORKSPACE_RPC)[keyof typeof WORKSPACE_RPC]
   | (typeof TASK_RPC)[keyof typeof TASK_RPC]
-  | (typeof VIEW_RPC)[keyof typeof VIEW_RPC];
+  | (typeof VIEW_RPC)[keyof typeof VIEW_RPC]
+  | (typeof SESSION_RPC)[keyof typeof SESSION_RPC];
 
 export interface HelloReq {
   protoVer: string;

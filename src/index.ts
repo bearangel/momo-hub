@@ -4,6 +4,7 @@ export * from './methods';
 export * from './groups';
 export * from './delegation';
 export * from './remote-view';
+export * from './session';
 export * from './events';
 export * from './resources';
 export * from './version';

@@ -1,4 +1,13 @@
 // 协议版本纪律：semver；不兼容变更 bump major（重打 tag、studio 跟进 pin）。
+// 1.15.0（远端会话 session.* 三方法，spec momo-studio docs/specs/2026-12-27-remote-session-hub-1.15-design.md §4）：
+// SESSION_RPC 增 session.send/session.stop/session.events（发起方→hub→目标节点定向转发：控制两线 +
+// events 分页拉取）+ SessionFromNode {fromNodeId?}（hub 转发权威置位，覆盖客户端携带值）+
+// SessionSendReq/Res、SessionStopReq/Res、SessionEventsReq/Res、SessionEventWire、SessionMessageHead
+// （bodyTruncated?）、SessionRemoteAgent + 九个线上上限常量（SEND_BODY 32KiB / EVENTS_PAGE 500 条·2MiB·
+// 信封 2.5MiB / HEAD_BODY 512KiB / EVENT_WIRE 2MiB / AGENTS 64）+ 转发超时两常量（events 30s、
+// send·stop 15s）+ METHOD_REQUIRED_MINOR 三方法登记 15（低版本调用方由分发守卫回
+// unsupported_method{requiredMinor:15}，既有条目零改动由快照锁钉住）。studio 镜像 hub/session-wire.ts
+// 字段与本文件逐字一致；hub 路由与实现在设计稿 §5。major 不动。
 // 1.14.0（验收继续 + 结构化交付物，spec moo-studio docs/specs/2026-11-18-acceptance-decision-ux-design.md §7）：
 // TASK_RPC 增 task.continue（TaskContinueReq {taskId, requirement 1..4000}/TaskContinueRes {runNo}）、
 // EVT 增 task.continued {taskId, runNo, requirement}；TaskReportPayload 增可选 deliverable（16 KiB 上限，
@@ -94,7 +103,7 @@
 //  全部向后兼容新增（MC7：未知 method/字段容忍已验，major 不动）。
 // 1.13.1（终审 C3b）：ViewMessagesReq 增可选 afterSeq?（wire:2 帧形态断线补拉
 // 方向——fromSeq 向后翻页无法表达「取 seq 之后」；hub 对 view 载荷透传零改动）。
-export const PROTOCOL_VERSION = '1.14.0';
+export const PROTOCOL_VERSION = '1.15.0';
 
 export function majorOf(v: string): number | null {
   const m = /^(\d+)\./.exec(v);

@@ -14,7 +14,7 @@
 // 4) 挂起项结算四出口：目标 res 对账 / 超时（events 缺省 30 秒、send·stop 缺省 15 秒 → internal
 //    「目标节点响应超时」）/ sendTo 判离线（node_offline，不占超时窗）/ 节点断开（目标 →
 //    node_offline；调用方 → 同样结算并丢弃结果——res 写向的是已断开的那条 socket，不泄漏给
-//    同 nodeId 重连后的另一条连接）。
+//    同 nodeId 重连后的另一条连接）。四条路都经 settlePending 这一个出口（源码形态锁）。
 // 5) session.* 不进 LEADER_ONLY_METHODS（与 task.steer 同例：权限锚在本 handler 的授权 SQL）；
 //    调用方 minor < 15 由分发层守卫回 unsupported_method（协议包 METHOD_REQUIRED_MINOR）。
 // 6) 日志（§5.6）：授权失败 / 超时 / 离线结算各一条 warn，字段只带 method / callerNodeId /
@@ -191,9 +191,12 @@ export class SessionRouter {
     const id = randomUUID();
     return new Promise<RpcOutcome>((resolve) => {
       const timer = setTimeout(() => {
-        this.pendingById.delete(id);
+        // 超时也经 settlePending 结算——挂起项的结算只有那一个出口。定时器能触发说明挂起项还在表上
+        // （其余出口都会清掉它）；查不到即已结算，直接返回。
+        const p = this.pendingById.get(id);
+        if (!p) return;
         logger.warn('会话转发超时', { method, callerNodeId, targetNodeId, sessionId });
-        resolve({ ok: false, error: err('internal', '目标节点响应超时') });
+        this.settlePending(p, { ok: false, error: err('internal', '目标节点响应超时') });
       }, this.timeoutFor(method));
       timer.unref?.();
       this.pendingById.set(id, { id, method, callerNodeId, targetNodeId, sessionId, settle: resolve, timer });
@@ -218,6 +221,7 @@ export class SessionRouter {
     return method === RPC.session.events ? SESSION_EVENTS_FORWARD_TIMEOUT_MS : SESSION_CONTROL_FORWARD_TIMEOUT_MS;
   }
 
+  /** 挂起项的唯一结算出口：清定时器 → 摘表 → 回结算（目标 res 对账 / 超时 / 离线三条路都经这里）。 */
   private settlePending(p: PendingSession, outcome: RpcOutcome): void {
     clearTimeout(p.timer);
     this.pendingById.delete(p.id);
@@ -225,7 +229,11 @@ export class SessionRouter {
   }
 }
 
+/** session.* 三方法名集合（模块级建一次）：上行 res 分流对每条 res 都要问一次下面的判定——镜像回执等
+ *  非会话 res 也经过那里，不在每次调用里新建数组。 */
+const SESSION_RPC_METHODS: ReadonlySet<string> = new Set(Object.values(RPC.session) as readonly string[]);
+
 /** 上行 res 分流判定：method 为 session.* 三方法（协议公开目录）即归本路由对账。 */
 export function isSessionRpcMethod(method: string): boolean {
-  return (Object.values(RPC.session) as readonly string[]).includes(method);
+  return SESSION_RPC_METHODS.has(method);
 }

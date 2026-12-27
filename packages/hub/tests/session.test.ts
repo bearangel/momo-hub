@@ -9,7 +9,7 @@
 // 「伪造 fromNodeId 被覆盖」与「peer 组发起方放行」两条用例归后续任务（Task 3）增补。
 import WebSocket from 'ws';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -782,5 +782,35 @@ describe('isSessionRpcMethod（上行 res 分流判定）', () => {
     for (const m of ['session', 'session.', 'session.open', 'session.sendx', 'xsession.send', RPC.view.subscribe, RPC.task.answer, TASK_WIRE.report, '']) {
       expect(isSessionRpcMethod(m), m).toBe(false);
     }
+  });
+});
+
+// ────────────────────────────────────────────────────────────────────────────
+// SessionRouter 源码形态锁：行为等价的重构没有线上可观测面，按源码形态锁定。
+// 读的是 src/session.ts，锁只看代码（先去注释——注释里提到某个调用不算数）。
+// ────────────────────────────────────────────────────────────────────────────
+
+const sessionCode: string = readFileSync(join(__dirname, '../src/session.ts'), 'utf8')
+  .replace(/\/\*[\s\S]*?\*\//g, '')
+  .replace(/\/\/.*$/gm, '');
+
+describe('SessionRouter 源码形态锁', () => {
+  it('挂起项结算只有一个出口：摘表与回结算各只出现一次，且都落在 settlePending 里——超时回调不得自己摘表 + 回结算绕过它', () => {
+    expect([...sessionCode.matchAll(/pendingById\.delete\(/g)], 'pendingById.delete( 的调用点').toHaveLength(1);
+    expect([...sessionCode.matchAll(/\.settle\(/g)], '.settle( 的调用点').toHaveLength(1);
+    const body = /private settlePending\(p: PendingSession, outcome: RpcOutcome\): void \{([^}]*)\}/.exec(sessionCode);
+    expect(body, 'settlePending 方法体应可定位').not.toBeNull();
+    expect(body![1]).toContain('pendingById.delete(');
+    expect(body![1]).toContain('.settle(');
+  });
+
+  it('isSessionRpcMethod 站在每条上行 res 的必经路径上：判定查模块级 Set，函数体内不做每次调用的数组分配', () => {
+    const fn = /export function isSessionRpcMethod\(method: string\): boolean \{([^}]*)\}/.exec(sessionCode);
+    expect(fn, 'isSessionRpcMethod 应可定位').not.toBeNull();
+    expect(fn![1]).toMatch(/[A-Z_]+\.has\(method\)/);
+    expect(fn![1]).not.toMatch(/Object\.(values|keys|entries)\(/);
+    expect(fn![1]).not.toContain('.includes(');
+    // 那个 Set 是模块级常量（加载时建一次），不是函数里现建的
+    expect(sessionCode).toMatch(/^const [A-Z_]+(?::[^=\n]+)? = new Set\(/m);
   });
 });

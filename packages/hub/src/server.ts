@@ -27,6 +27,7 @@ import { handleWorkspaceSnapshots, registerSnapshotRoutes } from './snapshots';
 import { MirrorRouter } from './mirror';
 import { DelegationRouter } from './delegations';
 import { RemoteViewRouter, isViewRpcMethod } from './remote-view';
+import { SessionRouter, isSessionRpcMethod } from './session';
 import { logger } from './logger';
 
 export interface HubServer {
@@ -45,6 +46,7 @@ export interface CreateHubServerOpts {
   keepaliveIntervalMs?: number; // 默认 30000；判死 = 2 × interval
   viewForwardTimeoutMs?: number; // 查看转发超时注入（T13 评审 Important② 用例消费；默认 10s）
   answerForwardTimeoutMs?: number; // 代答转发超时注入（M3.1；默认 10s）
+  sessionForwardTimeoutMs?: number; // 远端会话转发超时注入（1.15.0；默认 events 30s / send·stop 15s，注入值同时覆盖两类）
   /** 公网 origin（RM1-11）：设置后 catalog 的 downloadUrl 独占使用该 origin；
    *  非法值在此抛错（启动即失败，不静默降级）。 */
   publicOrigin?: string;
@@ -92,6 +94,10 @@ export function createHubServer(opts: CreateHubServerOpts): HubServer {
   const viewRouter = new RemoteViewRouter(db, registry, {
     ...(opts.viewForwardTimeoutMs !== undefined ? { forwardTimeoutMs: opts.viewForwardTimeoutMs } : {}),
   });
+  // 远端会话路由器（1.15.0：session.send/stop/events 定向透传 + 挂起按转发 id 对账——同生命周期单例）
+  const sessionRouter = new SessionRouter(db, registry, {
+    ...(opts.sessionForwardTimeoutMs !== undefined ? { forwardTimeoutMs: opts.sessionForwardTimeoutMs } : {}),
+  });
   // 存活 socket 登记：close() 据此排空 close 处理器——M2d 起离线钩子查库
   // （delegations），晚到的 close 事件若越过 close() 落在嵌入方 db.close() 之后，
   // 会以未捕获异常炸进程（index.ts 关停序 server.close()→db.close() 同暴露）。
@@ -103,7 +109,7 @@ export function createHubServer(opts: CreateHubServerOpts): HubServer {
   void app.register(websocket, { options: { maxPayload: HUB_WS_MAX_PAYLOAD_BYTES } });
   // ws RPC 分发表 = 组管理六方法 + M2c 镜像域两方法 + M2d 委派域四方法（M3.1 增
   // task.answer）+ M2e 查看域十方法（八公开 view.*〔M3.2 增 workspaces/files〕+
-  // 私有上行 view.consent/view.tail）。
+  // 私有上行 view.consent/view.tail）+ 1.15.0 远端会话域三方法（session.send/stop/events）。
   // workspace.snapshots/task.list 无组角色限制不进 LEADER_ONLY_METHODS 守卫直通；
   // workspace.mirror/task.delegate/task.cancel/task.answer/view.* 八方法 leader-only
   // 由守卫层校验（task.cancel/task.answer 提取器按 taskId 查 delegations 回填
@@ -148,6 +154,12 @@ export function createHubServer(opts: CreateHubServerOpts): HubServer {
     [RPC.view.files]: viewHandler(RPC.view.files),
     [VIEW_WIRE.consent]: (ctx, payload) => viewRouter.handleConsent(ctx, payload),
     [VIEW_WIRE.tail]: (ctx, payload) => viewRouter.handleTail(ctx, payload),
+    // 1.15.0 远端会话：发起方（委派 by_node_id）特权——非 leader-only，不入守卫表
+    // （沿 task.steer 先例——peer 组发起方未必是组长；权限锚在 handler 的授权 SQL，
+    // session.handleSession：会话精确匹配 + 每次复核双方仍在组）
+    [RPC.session.send]: (ctx, payload) => sessionRouter.handleSession(ctx, RPC.session.send, payload),
+    [RPC.session.stop]: (ctx, payload) => sessionRouter.handleSession(ctx, RPC.session.stop, payload),
+    [RPC.session.events]: (ctx, payload) => sessionRouter.handleSession(ctx, RPC.session.events, payload),
   };
   // 路由必须挂在 websocket 插件之后的 register 里：fastify 5.12 的 onRoute 钩子在 .get()
   // 调用时同步跑，而 register() 的插件加载推迟到 ready()——直接紧跟 register(websocket)
@@ -202,13 +214,15 @@ export function createHubServer(opts: CreateHubServerOpts): HubServer {
         if (env.kind === 'res') {
           // 上行 res 按 method 分流：task.report → 委派上报（M2d）；task.answer →
           // 代答转发对账（M3.1，id=转发 id 关联）；view.* 八方法 → 查看转发对账
-          // （M2e，id=转发 id 关联）；其余 → 镜像回执（M2c，唯一其余合法项）。
+          // （M2e，id=转发 id 关联）；session.* 三方法 → 远端会话转发对账（1.15.0，
+          // id=转发 id 关联）；其余 → 镜像回执（M2c，唯一其余合法项）。
           // 未匹配（迟到/重复/伪造/未知 method）由各路由器静默忽略。
           // hello 前的 res 不可能有对账项，一并忽略。
           if (session.helloDone) {
             if (env.method === TASK_WIRE.report) delegationRouter.acceptReport(session.nodeId, env);
             else if (env.method === RPC.task.answer) delegationRouter.acceptAnswerRes(session.nodeId, env);
             else if (isViewRpcMethod(env.method)) viewRouter.acceptViewRes(session.nodeId, env);
+            else if (isSessionRpcMethod(env.method)) sessionRouter.acceptSessionRes(session.nodeId, env);
             else mirrorRouter.acceptReceipt(session.nodeId, env);
           }
           return;
@@ -349,6 +363,8 @@ export function createHubServer(opts: CreateHubServerOpts): HubServer {
           delegationRouter.onNodeOffline(session.nodeId);
           // M2e：consent 回默认（RM2-9）+ 订阅双侧注销（RF#1）+ 查看在途结算
           viewRouter.onNodeOffline(session.nodeId);
+          // 1.15.0：远端会话在途转发结算（目标断开 → node_offline；请求方断开 → 丢弃结果）
+          sessionRouter.onNodeOffline(session.nodeId);
           registry.broadcast(EVT.nodeOffline, { nodeId: session.nodeId, at: Date.now() });
         }
       });

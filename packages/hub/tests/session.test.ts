@@ -1,27 +1,31 @@
 // hub 远端会话转发层契约锁（协议 1.15.0；spec momo-studio
 // docs/specs/2026-12-27-remote-session-hub-1.15-design.md §5 / §7）——
-// 真 socket 三客户端（发起方 L + 执行方 W + 旁观者 X）全真 wire 语义。夹具：L 组长建 lf 组、
-// W 入组；L task.delegate 给 W；W 以 task.report 上报 running 并回填会话。锁定：
-// 转发与对账（换 id + fromNodeId 置位 + 其余字段原样 + 应答逐字段透传 / 迟到·重复·伪造
-// 应答静默忽略）/ 授权（委派发起方 + 会话精确匹配 + 每次复核同组；不看委派状态；退组 / 组解散
-// 即收回）/ 调用方版本守卫与载荷形状校验（零转发）/ 离线与在途掉线即时结算 / 超时；
-// 末尾另有一组直接驱动 SessionRouter 的结算用例（请求方断开那条没有线上可观测面）。
-// 「伪造 fromNodeId 被覆盖」与「peer 组发起方放行」两条用例归后续任务（Task 3）增补。
+// 真 socket 多客户端（发起方 L + 执行方 W + 旁观者 X；peer 组用例四个成员）全真 wire 语义。夹具：
+// L 组长建 lf 组、W 入组；L task.delegate 给 W；W 以 task.report 上报 running 并回填会话。锁定：
+// 转发与对账（换 id + fromNodeId 置位〔客户端伪造值被覆盖〕+ 其余字段原样 + 应答逐字段透传 /
+// 迟到·重复·伪造应答静默忽略）/ 授权（委派发起方 + 会话精确匹配 + 每次复核同组；不看委派状态、
+// 不看组模式〔peer 组发起方放行、不锚组长〕；退组 / 组解散即收回）/ 调用方版本守卫与载荷形状
+// 校验（零转发）/ 目标版本门（目标 1.14 → node_unsupported，零转发）/ WS 信封上限（关系锁 +
+// 约 2.5 MiB 的大页完整到达 + 超 4 MiB 的帧断连）/ 离线与在途掉线即时结算 / 超时；
+// 另有直接驱动 SessionRouter 的用例（请求方断开、日志这些没有线上可观测面）与一组源码形态锁。
 import WebSocket from 'ws';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { openHubDatabase } from '../src/db';
 import { ensureHubIdentity } from '../src/identity';
 import { enrollNode } from '../src/auth';
-import { createHubServer, type HubServer } from '../src/server';
+import { createHubServer, HUB_WS_MAX_PAYLOAD_BYTES, type HubServer } from '../src/server';
 import { NodeRegistry } from '../src/registry';
+import { logger } from '../src/logger';
 import {
-  EVT, PROTOCOL_VERSION, RPC, SESSION_EVENTS_PAGE_MAX, SESSION_SEND_BODY_MAX, TASK_WIRE,
+  EVT, PROTOCOL_VERSION, RPC, SESSION_EVENTS_PAGE_BYTES_MAX, SESSION_EVENTS_PAGE_ENVELOPE_MAX, SESSION_EVENTS_PAGE_MAX,
+  SESSION_EVENT_WIRE_MAX, SESSION_HEAD_BODY_MAX, SESSION_SEND_BODY_MAX, TASK_WIRE,
   encodeEnvelope, makeRequest, parseEnvelope,
-  type Envelope, type RequestEnvelope, type ResponseEnvelope, type SessionEventsRes, type DelegationStatus,
+  type Envelope, type RequestEnvelope, type ResponseEnvelope, type SessionEventWire, type SessionEventsRes,
+  type SessionMessageHead, type DelegationStatus,
 } from 'momo-hub-protocol';
 
 const dataDir = mkdtempSync(join(tmpdir(), 'momo-hub-session-'));
@@ -144,14 +148,32 @@ function replyTarget(target: Client, req: Envelope, ok: boolean, payload: unknow
   target.ws.send(encodeEnvelope({ v: 1, kind: 'res', id: req.id, method: req.method, ok, payload }));
 }
 
+/** 「请求泄漏到了目标」的哨兵错误。 */
+const LEAKED_TO_TARGET = { code: 'internal', message: '【测试哨兵】请求被 hub 转发到了目标节点' };
+
+/** 给目标节点装一个自动应答器：收到 session.* 转发请求就回哨兵错误；返回卸载函数。给「hub 本该在它那里
+ *  拦下、不该转发」的用例段用——请求若被转发出去，调用方立刻拿到哨兵（断言当场红、带用例名），
+ *  而不是挂到用例超时。 */
+function autoRejectSessionReqs(target: Client): () => void {
+  const onMessage = (data: WebSocket.RawData): void => {
+    const e = parseEnvelope(String(data));
+    if (e?.kind === 'req' && isSessionReq(e)) replyTarget(target, e, false, LEAKED_TO_TARGET);
+  };
+  target.ws.on('message', onMessage);
+  return () => { target.ws.off('message', onMessage); };
+}
+
 const settle = (ms = 200): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 // ── 夹具 ──────────────────────────────────────────────────────────────────────
 
-/** lf 组夹具：L（组长）建组，W（执行方）与旁观者 X 凭同一邀请码入组。 */
-async function setupLfGroup(pref: string): Promise<{ l: Client; w: Client; x: Client; groupId: string }> {
+/** lf 组夹具：L（组长）建组，W（执行方）与旁观者 X 凭同一邀请码入组。workerProtoVer 让 W 以指定
+ *  协议版本 hello（目标版本门用例：connect 时报 1.14.0）。 */
+async function setupLfGroup(
+  pref: string, workerProtoVer: string = PROTOCOL_VERSION,
+): Promise<{ l: Client; w: Client; x: Client; groupId: string }> {
   const l = await connect(`${pref}-leader`);
-  const w = await connect(`${pref}-worker`);
+  const w = await connect(`${pref}-worker`, workerProtoVer);
   const x = await connect(`${pref}-bystander`);
   const created = await callRpc(l, RPC.group.create, { groupName: `远端会话-${pref}` });
   const groupId = resPayload(created).groupId as string;
@@ -160,6 +182,26 @@ async function setupLfGroup(pref: string): Promise<{ l: Client; w: Client; x: Cl
   await callRpc(w, RPC.group.join, { inviteCode });
   await callRpc(x, RPC.group.join, { inviteCode });
   return { l, w, x, groupId };
+}
+
+/** peer 组夹具（peer-mode.test.ts 同款装置）：A 建平行组（建组即带组长绑定承接空间），其余成员入组并各自
+ *  绑定承接空间（peer 组的草稿只能委派给已绑定的节点）。clients = [组长 A, …按传入顺序的成员]。 */
+async function setupPeerGroup(
+  pref: string, members: string[],
+): Promise<{ groupId: string; clients: Client[] }> {
+  const a = await connect(`${pref}-leader`);
+  const created = await callRpc(a, RPC.group.create, { groupName: `远端会话-${pref}`, mode: 'peer', bindWorkspaceName: `${pref}-空间` });
+  const groupId = resPayload(created).groupId as string;
+  const invite = await callRpc(a, RPC.group.invite, { groupId });
+  const inviteCode = resPayload(invite).inviteCode as string;
+  const clients: Client[] = [];
+  for (const name of members) {
+    const c = await connect(`${pref}-${name}`);
+    await callRpc(c, RPC.group.join, { inviteCode });
+    await callRpc(c, RPC.group.bind, { groupId, workspaceName: `${pref}-空间-${name}` });
+    clients.push(c);
+  }
+  return { groupId, clients: [a, ...clients] };
 }
 
 /** L 委派给 W，W 上报 running 并回填会话；等到 L 收到该任务的进度拍（账本已落 session_id）。 */
@@ -193,6 +235,42 @@ async function eventsRoundTrip(caller: Client, target: Client, sessionId: string
 
 const eventsReq = (w: Client, sessionId: string, extra: Record<string, unknown> = {}): Record<string, unknown> =>
   ({ targetNodeId: w.nodeId, sessionId, ...extra });
+
+/** 序列化后的 UTF-8 字节数（§2 反目标：线上大小一律按序列化后的字节计）。 */
+const wireBytes = (x: unknown): number => Buffer.byteLength(JSON.stringify(x), 'utf8');
+const MIB = 1024 * 1024;
+
+/** 「按构造合法」的满页（studio 侧 §6.1 四层防线各自不超上限）：事件载荷合计逼近 2 MiB，消息头正文把
+ *  整页补到逼近 2.5 MiB 信封预算。填充用 ASCII（每字符 1 字节、JSON 不转义），字节可精确计算。 */
+function buildBigPage(): { page: SessionEventsRes; eventBytes: number; envelopeBytes: number } {
+  const N_EVENTS = 400;
+  const N_MESSAGES = 20;
+  const MARGIN = 64 * 1024;
+  const mkEvent = (i: number, text: string): SessionEventWire => ({
+    seq: i + 1, messageId: `m-big-${i % N_MESSAGES}`, eventType: 'text_delta',
+    payload: { mirror: true, text }, createdAt: 1_700_000_000_000,
+  });
+  const mkHead = (i: number, body: string): SessionMessageHead => ({
+    id: `m-big-${i}`, sender: 'assistant', senderSlug: 'dev', senderName: '开发', source: 'local',
+    status: 'done', body, createdAt: 1_700_000_000_000,
+  });
+  // 事件段：每条文本长度 = （合计目标 − 每条固定开销 × 条数）÷ 条数
+  const eventsTarget = SESSION_EVENTS_PAGE_BYTES_MAX - MARGIN;
+  const eventOverhead = wireBytes(mkEvent(0, ''));
+  const eventText = 'x'.repeat(Math.floor((eventsTarget - eventOverhead * N_EVENTS) / N_EVENTS));
+  const events = Array.from({ length: N_EVENTS }, (_, i) => mkEvent(i, eventText));
+  const eventBytes = events.reduce((sum, e) => sum + wireBytes(e), 0);
+  // 消息头段：把整页补到信封预算
+  const pageWith = (body: string): SessionEventsRes => ({
+    events, messages: Array.from({ length: N_MESSAGES }, (_, i) => mkHead(i, body)),
+    agents: [{ slug: 'dev', name: '开发', isLeader: true, modelName: 'm-a' }],
+    hasMore: true, pageMaxSeq: N_EVENTS,
+  });
+  const pageOverhead = wireBytes(pageWith(''));
+  const headBody = 'y'.repeat(Math.floor((SESSION_EVENTS_PAGE_ENVELOPE_MAX - MARGIN - pageOverhead) / N_MESSAGES));
+  const page = pageWith(headBody);
+  return { page, eventBytes, envelopeBytes: wireBytes(page) };
+}
 
 beforeAll(async () => {
   server = createHubServer({ db, identity, dataDir });
@@ -490,7 +568,7 @@ describe('守卫与载荷形状校验', () => {
     old.ws.close(); w.ws.close();
   });
 
-  it('形状校验：limit 0 / 501、afterSeq -1、body 超 32 KiB、缺 sessionId、clientMessageId 缺失 → bad_request，W 没收到请求', async () => {
+  it('形状校验：limit 0 / 501、afterSeq -1、body 超 32 KiB、缺 sessionId、clientMessageId 缺失 / 超长（129）→ bad_request，W 没收到请求', async () => {
     const { l, w, x, groupId } = await setupLfGroup('shape');
     const { sessionId } = await delegateAndRun(l, w, groupId, 'shape');
     const base = { targetNodeId: w.nodeId, sessionId };
@@ -510,6 +588,8 @@ describe('守卫与载荷形状校验', () => {
       { name: 'body 非字符串', method: send, payload: { ...base, body: 123, clientMessageId: 'c1' } },
       { name: '缺 clientMessageId', method: send, payload: { ...base, body: 'hi' } },
       { name: 'clientMessageId 空串', method: send, payload: { ...base, body: 'hi', clientMessageId: '' } },
+      { name: 'clientMessageId 超长（129）', method: send, payload: { ...base, body: 'hi', clientMessageId: 'c'.repeat(129) } },
+      { name: 'clientMessageId 非字符串', method: send, payload: { ...base, body: 'hi', clientMessageId: 123 } },
       { name: '缺 sessionId', method: events, payload: { targetNodeId: w.nodeId, limit: 50 } },
       { name: 'sessionId 空串', method: events, payload: { ...base, sessionId: '', limit: 50 } },
       { name: 'sessionId 超长（129）', method: events, payload: { ...base, sessionId: 's'.repeat(129), limit: 50 } },
@@ -519,15 +599,18 @@ describe('守卫与载荷形状校验', () => {
       { name: '载荷为 null', method: events, payload: null },
       { name: '载荷为数组', method: events, payload: [sessionId] },
     ];
+    const stopAutoReject = autoRejectSessionReqs(w);
     for (const b of bads) {
       const r = await callRpc(l, b.method, b.payload);
       expect(errOf(r).code, `用例：${b.name}`).toBe('bad_request');
     }
+    stopAutoReject();
     await settle();
     expect(sessionReqs(w)).toHaveLength(0);
 
-    // 边界对照：恰好等于上限的值照常进转发路径（字节恰 32 KiB 的 body / limit 500 / afterSeq 0）
-    const okSend = await callAwaitForward(l, w, send, { ...base, body: 'x'.repeat(SESSION_SEND_BODY_MAX), clientMessageId: 'c-ok' });
+    // 边界对照：恰好等于上限的值照常进转发路径（字节恰 32 KiB 的 body / limit 500 / afterSeq 0 / 128 位 clientMessageId）
+    const okSend = await callAwaitForward(l, w, send, { ...base, body: 'x'.repeat(SESSION_SEND_BODY_MAX), clientMessageId: 'c'.repeat(128) });
+    expect(okSend.fwd.payload).toEqual({ ...base, body: 'x'.repeat(SESSION_SEND_BODY_MAX), clientMessageId: 'c'.repeat(128), fromNodeId: l.nodeId });
     replyTarget(w, okSend.fwd, true, { accepted: true, mode: 'turn' });
     expect(resPayload(await okSend.res)).toEqual({ accepted: true, mode: 'turn' });
     const okEvents = await callAwaitForward(l, w, events, {
@@ -542,6 +625,208 @@ describe('守卫与载荷形状校验', () => {
     expect(long.sessionId).toHaveLength(128);
     await eventsRoundTrip(l, w, long.sessionId, 2);
     l.ws.close(); w.ws.close(); x.ws.close();
+  });
+});
+
+// ────────────────────────────────────────────────────────────────────────────
+// 目标版本门（§5.3：转发前按目标连接的 peerProtoVer 复核 minor ≥ 15；与分发守卫对「调用方」
+// 版本回的 unsupported_method 是两个码、两道闸）
+// ────────────────────────────────────────────────────────────────────────────
+
+describe('目标版本门', () => {
+  it('W 协议 1.14.0（connect 时报旧版本）→ L 收到 node_unsupported（message 含 1.14.0 与 1.15），W 没收到请求', async () => {
+    // W 以 1.14.0 hello：建组 / 入组 / 接委派 / 上报 running 回填会话都是 1.14 已有的能力，照常成立
+    const { l, w, x, groupId } = await setupLfGroup('tgt-old', '1.14.0');
+    const { taskId, sessionId } = await delegateAndRun(l, w, groupId, 'tgt-old');
+    expect(ledgerRow(taskId)?.session_id).toBe(sessionId); // 授权能过——拦在后面的只能是版本门
+
+    const reqs = [
+      [RPC.session.events, eventsReq(w, sessionId, { limit: 50 })],
+      [RPC.session.send, { targetNodeId: w.nodeId, sessionId, body: 'hi', clientMessageId: 'c-old' }],
+      [RPC.session.stop, { targetNodeId: w.nodeId, sessionId }],
+    ] as const;
+    // W 像 1.14 节点那样对不认识的 session.* 回错误（哨兵）：hub 若越过了版本门，L 立刻拿到哨兵而不是 node_unsupported
+    const stopAutoReject = autoRejectSessionReqs(w);
+    for (const [method, payload] of reqs) {
+      const e = errOf(await callRpc(l, method, payload));
+      expect(e.code, `${method}：hub 不应转发，应直接回 node_unsupported`).toBe('node_unsupported');
+      expect(e.message, method).toContain('1.14.0'); // 目标节点的版本
+      expect(e.message, method).toContain('1.15'); // 所需版本
+    }
+    stopAutoReject();
+    // 拒绝发生在转发之前：W 没收到任何 session.* 请求
+    await settle();
+    expect(sessionReqs(w)).toHaveLength(0);
+
+    // 对照：同一个 L、同一组里换成 1.15 的执行方 → 照常转发（证明上面的拒绝来自目标版本门，不是链路）
+    const w2 = await connect('tgt-new-worker');
+    const invite = await callRpc(l, RPC.group.invite, { groupId });
+    await callRpc(w2, RPC.group.join, { inviteCode: resPayload(invite).inviteCode as string });
+    const fresh = await delegateAndRun(l, w2, groupId, 'tgt-new');
+    await eventsRoundTrip(l, w2, fresh.sessionId, 1);
+
+    l.ws.close(); w.ws.close(); x.ws.close(); w2.ws.close();
+  });
+});
+
+// ────────────────────────────────────────────────────────────────────────────
+// 请求方置位（§4.3：fromNodeId 只有 hub 写，覆盖客户端携带的同名键）
+// ────────────────────────────────────────────────────────────────────────────
+
+describe('fromNodeId 由 hub 权威置位', () => {
+  it('L 伪造 payload.fromNodeId=X → W 收到的 fromNodeId 仍是 L', async () => {
+    const { l, w, x, groupId } = await setupLfGroup('forge');
+    const { sessionId } = await delegateAndRun(l, w, groupId, 'forge');
+    // 伪造键放在载荷末尾：客户端自己的值若没被覆盖，W 会原样收到 X
+    const forged = { fromNodeId: x.nodeId };
+    const cases = [
+      [RPC.session.events, { targetNodeId: w.nodeId, sessionId, limit: 50, ...forged }, { pageMaxSeq: 1 }],
+      [RPC.session.send, { targetNodeId: w.nodeId, sessionId, body: 'hi', clientMessageId: 'c-forge', ...forged }, { accepted: true, mode: 'turn' }],
+      [RPC.session.stop, { targetNodeId: w.nodeId, sessionId, ...forged }, { ok: true }],
+    ] as const;
+    for (const [method, payload, reply] of cases) {
+      const { fwd, res } = await callAwaitForward(l, w, method, payload);
+      const fp = reqPayload(fwd);
+      expect(fp.fromNodeId, method).toBe(l.nodeId);
+      expect(fp.fromNodeId, method).not.toBe(x.nodeId);
+      // 其余字段原样、伪造值不残留：转发载荷 = 客户端载荷把 fromNodeId 换成 L
+      expect(fwd.payload, method).toEqual({ ...payload, fromNodeId: l.nodeId });
+      replyTarget(w, fwd, true, reply);
+      expect(resPayload(await res), method).toEqual(reply);
+    }
+    // X 没有以请求方身份留下任何痕迹：它既没发出请求，也没收到转发
+    await settle();
+    expect(sessionReqs(x)).toHaveLength(0);
+    l.ws.close(); w.ws.close(); x.ws.close();
+  });
+});
+
+// ────────────────────────────────────────────────────────────────────────────
+// WS 信封上限（§5.5：1 MiB → 4 MiB 给 session.events 事件页让路；之上仍拦）
+// ────────────────────────────────────────────────────────────────────────────
+
+describe('WS 信封上限', () => {
+  it('WS 上限关系锁：HUB_WS_MAX_PAYLOAD_BYTES − (SESSION_EVENT_WIRE_MAX + SESSION_HEAD_BODY_MAX) ≥ 1 MiB', () => {
+    // 关系锁（改一个不改另一个会红）：只剩一条事件的例外页 = 单条事件 2 MiB + 消息头正文 512 KiB，
+    // 上限减去它至少还得剩 1 MiB 给成员清单与信封零头（§5.5 上界证明）
+    expect(HUB_WS_MAX_PAYLOAD_BYTES - (SESSION_EVENT_WIRE_MAX + SESSION_HEAD_BODY_MAX)).toBeGreaterThanOrEqual(MIB);
+    expect(HUB_WS_MAX_PAYLOAD_BYTES).toBe(4 * 1024 * 1024);
+    // 多事件页：整页信封 ≤ 2.5 MiB，装得下
+    expect(HUB_WS_MAX_PAYLOAD_BYTES).toBeGreaterThan(SESSION_EVENTS_PAGE_ENVELOPE_MAX);
+  });
+
+  it('大页：W 应答约 2.5 MiB 的 session.events 载荷 → L 完整收到（逐字节长度一致）', async () => {
+    const { page, eventBytes, envelopeBytes } = buildBigPage();
+    // 这一页按构造合法（studio 侧 §6.1 四层防线各自不超上限）……
+    expect(page.events.length).toBeLessThanOrEqual(SESSION_EVENTS_PAGE_MAX);
+    expect(eventBytes).toBeLessThanOrEqual(SESSION_EVENTS_PAGE_BYTES_MAX);
+    expect(Math.max(...page.events.map((e) => wireBytes(e)))).toBeLessThanOrEqual(SESSION_EVENT_WIRE_MAX);
+    expect(Math.max(...page.messages.map((m) => wireBytes(m.body)))).toBeLessThanOrEqual(SESSION_HEAD_BODY_MAX);
+    expect(envelopeBytes).toBeLessThanOrEqual(SESSION_EVENTS_PAGE_ENVELOPE_MAX);
+    // ……且远超旧上限 1 MiB：旧上限下这一帧到不了 hub
+    expect(envelopeBytes).toBeGreaterThan(2 * MIB);
+
+    const { l, w, x, groupId } = await setupLfGroup('bigpage');
+    const { sessionId } = await delegateAndRun(l, w, groupId, 'bigpage');
+    // L 侧的原始帧（逐字节比对用——connect 的 inbox 只留解析后的信封）
+    const rawFrames: string[] = [];
+    l.ws.on('message', (data) => { rawFrames.push(String(data)); });
+
+    const { env, fwd, res } = await callAwaitForward(l, w, RPC.session.events, eventsReq(w, sessionId, { limit: SESSION_EVENTS_PAGE_MAX }));
+    const reply: ResponseEnvelope<SessionEventsRes> = { v: 1, kind: 'res', id: fwd.id, method: RPC.session.events, ok: true, payload: page };
+    const raw = encodeEnvelope(reply);
+    const sentBytes = Buffer.byteLength(raw, 'utf8');
+    expect(sentBytes).toBeGreaterThan(2 * MIB);
+
+    // 两种结局赛跑：L 收到应答 / W 的连接被 hub 断开（超限帧的 ws 行为）
+    const wClosed = new Promise<number | undefined>((resolve) => w.ws.once('close', (code) => resolve(code)));
+    w.ws.send(raw);
+    const outcome = await Promise.race([
+      res.then((r) => ({ kind: 'res' as const, r })),
+      wClosed.then((code) => ({ kind: 'w-closed' as const, code })),
+    ]);
+    if (outcome.kind === 'w-closed') {
+      throw new Error(`W 的连接被 hub 断开（close code ${outcome.code}）——约 2.5 MiB 的应答帧没过 WS 上限`);
+    }
+    const r = outcome.r;
+    expect(r.kind === 'res' && r.ok, JSON.stringify(r.payload)).toBe(true);
+    // 应答原样：整页逐字段相同、pageMaxSeq 不丢
+    expect(r.payload).toEqual(page);
+    expect((r.payload as SessionEventsRes).pageMaxSeq).toBe(page.pageMaxSeq);
+    // 逐字节：L 侧的原始帧 = 应答原样装进回给调用方原始请求 id 的信封（与 W 发出的帧只差请求 id——
+    // hub 把转发 id 换回调用方的原始 id，两个 id 等长 → 帧等长）；W 的连接没有被断
+    const rawFrame = rawFrames.find((f) => f.includes(`"id":"${env.id}"`));
+    expect(rawFrame, 'L 侧应捕获到该应答的原始帧')
+      .toBe(`{"v":1,"kind":"res","id":"${env.id}","method":"${RPC.session.events}","ok":true,"payload":${JSON.stringify(page)}}`);
+    expect(Buffer.byteLength(rawFrame!, 'utf8')).toBe(sentBytes - Buffer.byteLength(fwd.id) + Buffer.byteLength(env.id));
+    expect(wireBytes(r.payload)).toBe(envelopeBytes);
+    expect(w.ws.readyState).toBe(WebSocket.OPEN);
+    l.ws.close(); w.ws.close(); x.ws.close();
+  });
+
+  it('超过 4 MiB 的帧 → 发送方的连接被断（ws maxPayload 行为，记录为事实——上限没有随 4 MiB 一起被摘掉）', async () => {
+    const { l, w, x } = await setupLfGroup('oversize');
+    // W 发一条整帧 > HUB_WS_MAX_PAYLOAD_BYTES 的 res（id 与任何挂起项无关）
+    const oversize = encodeEnvelope({
+      v: 1, kind: 'res', id: randomUUID(), method: RPC.session.events, ok: true, payload: { filler: 'x'.repeat(HUB_WS_MAX_PAYLOAD_BYTES) },
+    });
+    expect(Buffer.byteLength(oversize, 'utf8')).toBeGreaterThan(HUB_WS_MAX_PAYLOAD_BYTES);
+    const wClosed = new Promise<number | undefined>((resolve) => w.ws.once('close', (code) => resolve(code)));
+    w.ws.send(oversize);
+    // hub 侧 ws 对超限帧以 1009 判错——先发关闭帧，再由 @fastify/websocket 的错误处理器 terminate 连接。
+    // 关闭帧是否赶在销毁前到达客户端取决于时序（实测两种都出现：整文件跑 1009、单跑 1006），
+    // 要记的事实是「发送方的连接被断」——两个码都算
+    expect([1006, 1009]).toContain(await wClosed);
+    // hub 按普通断连处理：广播 W 离线；其余连接与 hub 本身不受影响
+    await l.next((e) => e.kind === 'evt' && e.method === EVT.nodeOffline && (e.payload as { nodeId: string }).nodeId === w.nodeId);
+    const still = await callRpc(l, RPC.group.list, {});
+    expect(still.kind === 'res' && still.ok).toBe(true);
+    l.ws.close(); x.ws.close();
+  });
+});
+
+// ────────────────────────────────────────────────────────────────────────────
+// peer 组（§5.2「不看组模式」：授权锚是委派发起方，不锚组长——peer 组没有组长特权）
+// ────────────────────────────────────────────────────────────────────────────
+
+describe('peer 组', () => {
+  it('peer 组：成员间草稿委派、W report running 回填会话后，发起方调 session.events 成功；组长之外的成员调 → forbidden', async () => {
+    // A 组长（建组即绑定）、B / C / D 成员入组并绑定承接空间
+    const { groupId, clients } = await setupPeerGroup('peer-sess', ['b', 'c', 'd']);
+    const [a, b, c, d] = clients as [Client, Client, Client, Client];
+    // 成员间草稿委派：B（非组长）→ C（非组长，已绑定）；C 上报 running 回填会话
+    const del = await callRpc(b, RPC.task.delegate, {
+      groupId, targetNodeId: c.nodeId, workspaceName: 'peer-sess-空间',
+      task: { title: '平行组草稿', prompt: 'p', draft: true },
+    });
+    const taskId = resPayload(del).taskId as string;
+    const sessionId = 'sess-peer';
+    report(c, taskId, { status: 'running', sessionId, progress: { lastSeq: 1, excerpt: '开跑' } });
+    await b.next((e) => e.kind === 'evt' && e.method === EVT.taskProgress
+      && (e.payload as { taskId: string }).taskId === taskId);
+    expect(ledgerRow(taskId)?.session_id).toBe(sessionId);
+
+    // 发起方 B（非组长）调 → 转发给 C、fromNodeId=B、应答原样
+    const { fwd, res } = await callAwaitForward(b, c, RPC.session.events, eventsReq(c, sessionId, { limit: 50 }));
+    expect(reqPayload(fwd).fromNodeId).toBe(b.nodeId);
+    replyTarget(c, fwd, true, { pageMaxSeq: 5 });
+    expect(resPayload(await res)).toEqual({ pageMaxSeq: 5 });
+
+    // 组长之外的成员 D（非发起方）调 → forbidden；组长 A 自己（非发起方）调 → forbidden——授权锚是
+    // 委派发起方，不是组长；同码同文
+    const reqsBefore = sessionReqs(c).length;
+    const byD = await callRpc(d, RPC.session.events, eventsReq(c, sessionId, { limit: 50 }));
+    expect(errOf(byD).code).toBe('forbidden');
+    const byLeader = await callRpc(a, RPC.session.events, eventsReq(c, sessionId, { limit: 50 }));
+    expect(errOf(byLeader).code).toBe('forbidden');
+    expect(errOf(byLeader).message).toBe(errOf(byD).message);
+    expect(errOf(byLeader).message).toBe('仅该会话所属委派的发起方可访问');
+    // 拒绝发生在转发之前：C 没再收到请求，A / D 没收到任何 session.* 请求
+    await settle();
+    expect(sessionReqs(c)).toHaveLength(reqsBefore);
+    expect(sessionReqs(a)).toHaveLength(0);
+    expect(sessionReqs(d)).toHaveLength(0);
+    a.ws.close(); b.ws.close(); c.ws.close(); d.ws.close();
   });
 });
 
@@ -648,14 +933,15 @@ describe('离线与超时', () => {
 // ────────────────────────────────────────────────────────────────────────────
 
 describe('挂起项结算（直接驱动 SessionRouter，真库 + 桩 socket）', () => {
-  /** 目标节点的桩连接：记录 hub 发出的信封、按「已送达」回调（sendTo → 'sent'）。 */
-  function stubTarget(nodeId: string): { registry: NodeRegistry; sent: RequestEnvelope[] } {
+  /** 目标节点的桩连接：记录 hub 发出的信封、按「已送达」回调（sendTo → 'sent'）。
+   *  peerProtoVer 是这条连接 hello 时上报的协议版本（目标版本门 / 日志用例让目标报 1.14.0）。 */
+  function stubTarget(nodeId: string, peerProtoVer: string = PROTOCOL_VERSION): { registry: NodeRegistry; sent: RequestEnvelope[] } {
     const sent: RequestEnvelope[] = [];
     const ws = {
       send: (raw: string, cb?: (err?: Error) => void) => { sent.push(parseEnvelope(raw) as RequestEnvelope); cb?.(undefined); },
     } as unknown as WebSocket;
     const registry = new NodeRegistry();
-    registry.add({ nodeId, nodeName: 'stub-target', ws, alive: true, peerProtoVer: PROTOCOL_VERSION });
+    registry.add({ nodeId, nodeName: 'stub-target', ws, alive: true, peerProtoVer });
     return { registry, sent };
   }
 
@@ -768,6 +1054,98 @@ describe('挂起项结算（直接驱动 SessionRouter，真库 + 桩 socket）'
     expect(await fast.handleSession(ctx(registry), RPC.session.events, eventsReq)).toEqual(timedOut);
     expect(await fast.handleSession(ctx(registry), RPC.session.send, sendReq)).toEqual(timedOut);
     expect(await fast.handleSession(ctx(registry), RPC.session.stop, { targetNodeId: target, sessionId: 'sess-unit-2' })).toEqual(timedOut);
+  });
+
+  it('日志不带正文：授权失败 / 超时 / 离线结算三条 warn 的参数序列化后不含 body 与事件载荷原文（spy logger.warn）', async () => {
+    const { SessionRouter } = await import('../src/session');
+    // 两个哨兵：正文与事件载荷各一个（全局唯一——日志参数里出现即泄漏）
+    const bodySecret = `BODY-SECRET-${randomUUID()}`;
+    const payloadSecret = `PAYLOAD-SECRET-${randomUUID()}`;
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    try {
+      const caller = 'log-caller';
+      const bystander = 'log-bystander';
+      const target = 'log-target';
+      const sessionId = 'sess-log';
+      seedDelegation(caller, target, sessionId);
+      const ctx = (nodeId: string, reg: NodeRegistry) => ({ db, registry: reg, nodeId });
+      const { registry, sent } = stubTarget(target);
+      const sendReq = { targetNodeId: target, sessionId, body: bodySecret, clientMessageId: 'c-log' };
+      const eventsReq = { targetNodeId: target, sessionId, limit: 50 };
+
+      // ① 授权失败：旁观者带着正文调 send → forbidden
+      const router = new SessionRouter(db, registry);
+      expect(await router.handleSession(ctx(bystander, registry), RPC.session.send, sendReq))
+        .toEqual({ ok: false, error: { code: 'forbidden', message: '仅该会话所属委派的发起方可访问' } });
+
+      // ② 超时：发起方带着正文调 send，目标不应答 → internal；随后目标迟到的事件页（带事件载荷）静默丢弃
+      const fast = new SessionRouter(db, registry, { forwardTimeoutMs: 20 });
+      expect(await fast.handleSession(ctx(caller, registry), RPC.session.send, sendReq))
+        .toEqual({ ok: false, error: { code: 'internal', message: '目标节点响应超时' } });
+      fast.acceptSessionRes(target, {
+        v: 1, kind: 'res', id: randomUUID(), method: RPC.session.events, ok: true,
+        payload: { events: [{ payload: { text: payloadSecret } }], pageMaxSeq: 1 },
+      });
+
+      // ③ 离线结算三处：目标在途断开 / 请求方在途断开 / 目标不在线（sendTo → 'offline'）
+      const p1 = router.handleSession(ctx(caller, registry), RPC.session.events, eventsReq);
+      router.onNodeOffline(target);
+      expect(await p1).toEqual({ ok: false, error: { code: 'node_offline', message: '目标节点在处理期间离线' } });
+      const p2 = router.handleSession(ctx(caller, registry), RPC.session.events, eventsReq);
+      router.onNodeOffline(caller);
+      expect(await p2).toEqual({ ok: false, error: { code: 'node_offline', message: '请求方已断开' } });
+      const empty = new NodeRegistry();
+      expect(await new SessionRouter(db, empty).handleSession(ctx(caller, empty), RPC.session.send, sendReq))
+        .toEqual({ ok: false, error: { code: 'node_offline', message: '目标节点不在线' } });
+
+      // 正文确实走过了路由器（转发给目标的载荷里有它）——「日志里没有」才是有意义的结论
+      expect(JSON.stringify(sent.map((e) => e.payload))).toContain(bodySecret);
+
+      // 三类 warn 共五条都发生了；每条的字段恰是 §5.6 的四个——method / callerNodeId / targetNodeId / sessionId
+      const sessionWarns = warn.mock.calls.filter(([msg]) => typeof msg === 'string' && msg.startsWith('会话'));
+      const messages = sessionWarns.map(([msg]) => msg as string);
+      expect(messages.filter((m) => m.includes('会话访问被拒'))).toHaveLength(1);
+      expect(messages.filter((m) => m.includes('会话转发超时'))).toHaveLength(1);
+      expect(messages.filter((m) => m.includes('会话转发离线结算'))).toHaveLength(3);
+      for (const [msg, meta] of sessionWarns) {
+        expect(Object.keys(meta as Record<string, unknown>).sort(), String(msg))
+          .toEqual(['callerNodeId', 'method', 'sessionId', 'targetNodeId']);
+      }
+      // 参数序列化后不含正文与事件载荷原文（查全部 warn 调用，不只会话相关的）
+      for (const call of warn.mock.calls) {
+        expect(JSON.stringify(call)).not.toContain(bodySecret);
+        expect(JSON.stringify(call)).not.toContain(payloadSecret);
+      }
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('目标协议过旧的 warn 同样只带四个字段、不带载荷（§5.6 四条 warn 里的第四条；请求没有转发出去）', async () => {
+    const { SessionRouter } = await import('../src/session');
+    const bodySecret = `BODY-SECRET-${randomUUID()}`;
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    try {
+      const caller = 'log-ver-caller';
+      const target = 'log-ver-target';
+      const sessionId = 'sess-log-ver';
+      seedDelegation(caller, target, sessionId);
+      const { registry, sent } = stubTarget(target, '1.14.0');
+      // 转发超时调小：版本门若失效（请求被转发出去、桩目标不应答），本条几毫秒内红，而不是等 15 秒的缺省超时
+      const out = await new SessionRouter(db, registry, { forwardTimeoutMs: 20 }).handleSession({ db, registry, nodeId: caller }, RPC.session.send, {
+        targetNodeId: target, sessionId, body: bodySecret, clientMessageId: 'c-log-ver',
+      });
+      expect(out).toMatchObject({ ok: false, error: { code: 'node_unsupported' } });
+      expect((out as { error: { message: string } }).error.message).toContain('1.14.0');
+      expect(sent).toHaveLength(0); // 没转发——正文没出 hub
+      const gateWarns = warn.mock.calls.filter(([msg]) => typeof msg === 'string' && msg.includes('协议过旧'));
+      expect(gateWarns).toHaveLength(1);
+      expect(Object.keys(gateWarns[0]![1] as Record<string, unknown>).sort())
+        .toEqual(['callerNodeId', 'method', 'sessionId', 'targetNodeId']);
+      expect(JSON.stringify(warn.mock.calls)).not.toContain(bodySecret);
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
 

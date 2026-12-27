@@ -1,6 +1,7 @@
 // hub 远端会话转发层（协议 1.15.0，spec momo-studio docs/specs/2026-12-27-remote-session-hub-1.15-design.md §5）——
 // session.send / stop / events 三方法定向透传：授权锚「委派发起方 + 会话精确匹配 + 每次复核同组」
-// （§5.2）、载荷形状校验、换 id 转发 + 挂起表按 id 对账（§5.4）、断开双侧结算。形状照 remote-view.ts。
+// （§5.2）、目标版本门（§5.3）、载荷形状校验、换 id 转发 + 挂起表按 id 对账（§5.4）、断开双侧结算。
+// 形状照 remote-view.ts。
 //
 // ▲ wire 约定（协议单源在协议包 src/session.ts 的 SESSION_RPC，本注释为 hub 侧执行语义）：
 // 1) 调用方（主节点）→ hub → 目标节点（子节点）：hub 以 req 信封「原 method + 新 id」转发，
@@ -15,15 +16,18 @@
 //    「目标节点响应超时」）/ sendTo 判离线（node_offline，不占超时窗）/ 节点断开（目标 →
 //    node_offline；调用方 → 同样结算并丢弃结果——res 写向的是已断开的那条 socket，不泄漏给
 //    同 nodeId 重连后的另一条连接）。四条路都经 settlePending 这一个出口（源码形态锁）。
-// 5) session.* 不进 LEADER_ONLY_METHODS（与 task.steer 同例：权限锚在本 handler 的授权 SQL）；
-//    调用方 minor < 15 由分发层守卫回 unsupported_method（协议包 METHOD_REQUIRED_MINOR）。
-// 6) 日志（§5.6）：授权失败 / 超时 / 离线结算各一条 warn，字段只带 method / callerNodeId /
-//    targetNodeId / sessionId——不带正文与事件载荷；成功路径不记。
+// 5) 版本两道闸、两个码（§5.3）：调用方 minor < 15 由分发层守卫回 unsupported_method（协议包
+//    METHOD_REQUIRED_MINOR；session.* 不进 LEADER_ONLY_METHODS——与 task.steer 同例，权限锚在
+//    本 handler 的授权 SQL）；目标连接 minor < 15 由转发前的目标版本门回 node_unsupported
+//    （照 delegations.handleAnswer 对目标 worker 的复核写法），不转发。
+// 6) 日志（§5.6）：授权失败 / 目标版本不足 / 超时 / 离线结算各一条 warn，字段只带 method /
+//    callerNodeId / targetNodeId / sessionId——不带正文与事件载荷；成功路径不记。
 import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import {
-  RPC,
+  METHOD_REQUIRED_MINOR, RPC, SESSION_RPC_REQUIRED_MINOR,
   SESSION_CONTROL_FORWARD_TIMEOUT_MS, SESSION_EVENTS_FORWARD_TIMEOUT_MS, SESSION_EVENTS_PAGE_MAX, SESSION_SEND_BODY_MAX,
+  minorOf,
   type ResponseEnvelope, type RpcErrorPayload,
 } from 'momo-hub-protocol';
 import type { NodeRegistry } from './registry';
@@ -32,9 +36,11 @@ import { logger } from './logger';
 
 const err = (code: RpcErrorPayload['code'], message: string): RpcErrorPayload => ({ code, message });
 
-/** 载荷字段长度上界（§5.2）：targetNodeId 64 / sessionId 128。 */
+/** 载荷字段长度上界（§5.2）：targetNodeId 64 / sessionId 128 / clientMessageId 128（字符数；
+ *  studio 生成的是 UUID，上界只是 hub 自己的载荷卫生——子节点对非 UUID 的值会换成随机 id）。 */
 const TARGET_NODE_ID_MAX = 64;
 const SESSION_ID_MAX = 128;
+const CLIENT_MESSAGE_ID_MAX = 128;
 
 /** 授权 SQL（§5.2；设计稿的带编号占位符 ?1/?2/?3 改为等价的匿名 ?——better-sqlite3 的位置数组
  *  绑定不认带编号占位符，绑定顺序不变）：会话精确匹配该委派 + 调用方是该委派的发起方 + 双方
@@ -62,7 +68,7 @@ function isSafeIntegerAtLeast(raw: unknown, min: number): raw is number {
 
 /**
  * 载荷形状校验（§5.2，按方法分三档）：通用两键 targetNodeId（1..64）/ sessionId（1..128）；
- * send 另要 body 为字符串且 UTF-8 ≤ SESSION_SEND_BODY_MAX、clientMessageId 非空字符串；
+ * send 另要 body 为字符串且 UTF-8 ≤ SESSION_SEND_BODY_MAX、clientMessageId 为 1..128 字符的字符串；
  * events 另要 afterSeq（缺省 0）为非负安全整数、limit 为 [1, SESSION_EVENTS_PAGE_MAX] 内的整数；
  * stop 无附加项。未知字段容忍（minor 向前兼容纪律——groupId 等原样透传，不参与授权：
  * 授权锚是账本行，不信任载荷自报的组）。
@@ -81,8 +87,8 @@ function parseSessionPayload(
       if (typeof payload.body !== 'string' || Buffer.byteLength(payload.body, 'utf8') > SESSION_SEND_BODY_MAX) {
         return { ok: false, message: `body 必须是字符串且 UTF-8 不超过 ${SESSION_SEND_BODY_MAX} 字节` };
       }
-      if (typeof payload.clientMessageId !== 'string' || payload.clientMessageId.length === 0) {
-        return { ok: false, message: 'clientMessageId 缺失' };
+      if (boundedStr(payload.clientMessageId, CLIENT_MESSAGE_ID_MAX) === null) {
+        return { ok: false, message: `clientMessageId 缺失或超长（1-${CLIENT_MESSAGE_ID_MAX} 字符）` };
       }
       return { ok: true, targetNodeId, sessionId, payload };
     case RPC.session.stop:
@@ -135,8 +141,8 @@ export class SessionRouter {
 
   /**
    * session.* 三方法统一入口（非 leader-only：调用方 minor 门槛由分发层守卫校验；权限锚在此处的
-   * 授权 SQL）。校验序：载荷形状（bad_request）→ 授权（forbidden）→ 定向转发（sendTo 判离线
-   * 即回 node_offline，不占超时窗）→ 目标 res 原样透传。
+   * 授权 SQL）。校验序：载荷形状（bad_request）→ 授权（forbidden）→ 目标版本门（node_unsupported，
+   * 不转发）→ 定向转发（sendTo 判离线即回 node_offline，不占超时窗）→ 目标 res 原样透传。
    */
   handleSession(ctx: GroupHandlerContext, method: string, payload: unknown): Promise<RpcOutcome> {
     const parsed = parseSessionPayload(method, payload);
@@ -146,6 +152,21 @@ export class SessionRouter {
     if (!this.isAuthorized(sessionId, targetNodeId, callerNodeId)) {
       logger.warn('会话访问被拒：非该会话所属委派的发起方，或双方已不同组', { method, callerNodeId, targetNodeId, sessionId });
       return Promise.resolve({ ok: false, error: err('forbidden', '仅该会话所属委派的发起方可访问') });
+    }
+    // 目标版本门（§5.3，照 delegations.handleAnswer 对目标 worker 的复核写法）：目标连接的协议
+    // minor 低于该方法的门槛即不转发——1.14 的节点没有 session.* 应答器，转过去只会挂到超时。
+    // 目标离线（注册表查无）不在本门处理，照旧走下方 node_offline 路径（离线语义优先）。
+    const targetConn = this.registry.get(targetNodeId);
+    if (targetConn) {
+      const requiredMinor = METHOD_REQUIRED_MINOR[method] ?? SESSION_RPC_REQUIRED_MINOR;
+      const targetMinor = minorOf(targetConn.peerProtoVer);
+      if (targetMinor === null || targetMinor < requiredMinor) {
+        logger.warn('会话转发被拒：目标节点协议过旧', { method, callerNodeId, targetNodeId, sessionId });
+        return Promise.resolve({
+          ok: false,
+          error: err('node_unsupported', `目标节点协议版本 ${targetConn.peerProtoVer} 过低（需 1.${requiredMinor} 及以上），无法访问远端会话`),
+        });
+      }
     }
     return this.forward(callerNodeId, targetNodeId, method, sessionId, parsed.payload);
   }

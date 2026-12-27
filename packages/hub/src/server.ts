@@ -10,8 +10,11 @@ import os from 'node:os';
 import path from 'node:path';
 import type { WebSocket } from 'ws';
 
-/** ws 单消息尺寸上限（字节）——信封级 DoS 防线（见 register(websocket) 处注释） */
-const HUB_WS_MAX_PAYLOAD_BYTES = 1_048_576;
+/** ws 单消息尺寸上限（字节）——信封级 DoS 防线（见 register(websocket) 处注释）。
+ *  1.15.0 起 4 MiB：自 1.15 协议最大合法载荷是 session.events 应答，1 MiB 装不下一页。
+ *  导出供关系锁断言（tests/session.test.ts：HUB_WS_MAX_PAYLOAD_BYTES − (SESSION_EVENT_WIRE_MAX
+ *  + SESSION_HEAD_BODY_MAX) ≥ 1 MiB——改一个不改另一个会红）。 */
+export const HUB_WS_MAX_PAYLOAD_BYTES = 4 * 1024 * 1024;
 import {
   EVT, METHOD_REQUIRED_MINOR, PROTOCOL_VERSION, RPC, TASK_WIRE, VIEW_WIRE, encodeEnvelope,
   isCompatible, minorOf, parseEnvelope,
@@ -104,8 +107,13 @@ export function createHubServer(opts: CreateHubServerOpts): HubServer {
   const liveSockets = new Set<WebSocket>();
   const app = fastify({ logger: false });
   // 信封级尺寸上限（2026-11-16 审查 MEDIUM 修复）：ws 默认 maxPayload 100MiB——
-  // 已认证节点可单条巨包打 CPU/内存（parseEnvelope 整包 JSON.parse）。协议最大
-  // 合法载荷 = prompt 16KB + payload+options 64KB 字符，1MB 绰绰有余。
+  // 已认证节点可单条巨包打 CPU/内存（parseEnvelope 整包 JSON.parse）。0.7.4 定 1 MiB
+  // （当时协议最大合法载荷 = prompt 16KB + payload+options 64KB 字符）；1.15.0 起协议最大
+  // 合法载荷是 session.events 应答，上限抬到 4 MiB 给事件页让路。上界按构造成立（设计稿 §5.5）：
+  // 多事件页整页信封 ≤ 2.5 MiB；只剩一条事件的例外页 = 单条事件 ≤ 2 MiB + 消息头正文 ≤ 512 KiB
+  // + 成员清单与信封零头 < 100 KiB，≈ 2.6 MiB——两种页都 < 3 MiB，4 MiB 之上仍拦（超限帧由 ws
+  // 断开发送方的连接，hub 进程不崩）。这是改 0.7.4 的安全参数：hub 单条消息的内存上限 1 → 4 MiB，
+  // 仍远低于 ws 默认、且只有已认证节点能连（CHANGELOG 0.7.8 点名，请负责人知悉）。
   void app.register(websocket, { options: { maxPayload: HUB_WS_MAX_PAYLOAD_BYTES } });
   // ws RPC 分发表 = 组管理六方法 + M2c 镜像域两方法 + M2d 委派域四方法（M3.1 增
   // task.answer）+ M2e 查看域十方法（八公开 view.*〔M3.2 增 workspaces/files〕+

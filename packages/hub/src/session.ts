@@ -12,10 +12,10 @@
 // 3) 授权不看委派状态（任务结束后接着聊）、不看组模式（peer 组的发起方同样成立）；发起方或
 //    目标任一方退组、组解散即收回（账本行留作历史 ≠ 授权留作历史）。不命中一律 forbidden
 //    同码同文——不区分「会话不存在 / 不是你的 / 目标不对 / 已退组」，不泄露会话是否存在。
-// 4) 挂起项结算四出口：目标 res 对账 / 超时（events 缺省 30 秒、send·stop 缺省 15 秒 → internal
-//    「目标节点响应超时」）/ sendTo 判离线（node_offline，不占超时窗）/ 节点断开（目标 →
-//    node_offline；调用方 → 同样结算并丢弃结果——res 写向的是已断开的那条 socket，不泄漏给
-//    同 nodeId 重连后的另一条连接）。四条路都经 settlePending 这一个出口（源码形态锁）。
+// 4) 挂起项结算只有一个出口 settlePending（源码形态锁：摘表与回结算在源码里各只一处），调用点恰
+//    五个：目标 res 对账 / 超时（events 缺省 30 秒、send·stop 缺省 15 秒 → internal「目标节点响应超时」）/
+//    sendTo 判离线（node_offline，不占超时窗）/ 节点断开·目标（node_offline）/ 节点断开·调用方（同样
+//    结算并丢弃结果——res 写向的是已断开的那条 socket，不泄漏给同 nodeId 重连后的另一条连接）。
 // 5) 版本两道闸、两个码（§5.3）：调用方 minor < 15 由分发层守卫回 unsupported_method（协议包
 //    METHOD_REQUIRED_MINOR；session.* 不进 LEADER_ONLY_METHODS——与 task.steer 同例，权限锚在
 //    本 handler 的授权 SQL）；目标连接 minor < 15 由转发前的目标版本门回 node_unsupported
@@ -244,7 +244,8 @@ export class SessionRouter {
     return method === RPC.session.events ? SESSION_EVENTS_FORWARD_TIMEOUT_MS : SESSION_CONTROL_FORWARD_TIMEOUT_MS;
   }
 
-  /** 挂起项的唯一结算出口：清定时器 → 摘表 → 回结算（目标 res 对账 / 超时 / 离线三条路都经这里）。 */
+  /** 挂起项的唯一结算出口：清定时器 → 摘表 → 回结算——五个调用点（目标 res 对账 / 超时 / sendTo 判离线 /
+   *  节点断开·目标 / 节点断开·调用方）都经这里。 */
   private settlePending(p: PendingSession, outcome: RpcOutcome): void {
     clearTimeout(p.timer);
     this.pendingById.delete(p.id);

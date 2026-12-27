@@ -46,7 +46,7 @@ export interface SessionMessageHead {
 }
 export interface SessionEventsRes {
   events: SessionEventWire[]; messages: SessionMessageHead[]; agents: SessionRemoteAgent[]; hasMore: boolean;
-  /** 本页返回的原始行（截断之后、清洗之前）的最大序号；空页为 0 */
+  /** 本页推进游标的序号：没丢事件时为原始行（截断之后、清洗之前）的最大序号；丢了尾部事件时为最后一个返回事件对应的原始序号；空页为 0 */
   pageMaxSeq: number;
 }
 

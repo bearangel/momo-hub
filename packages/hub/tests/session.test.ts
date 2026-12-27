@@ -597,8 +597,10 @@ describe('离线与超时', () => {
   });
 
   it('超时：W 不应答 → L 收到 internal「目标节点响应超时」（forwardTimeoutMs 调小）', async () => {
-    // 第二个 hub 实例：sessionForwardTimeoutMs 注入同时覆盖 events（缺省 30s）与 send / stop（缺省 15s）
-    const server2 = createHubServer({ db, identity, dataDir, sessionForwardTimeoutMs: 150 });
+    // 第二个 hub 实例：sessionForwardTimeoutMs 注入同时覆盖 events（缺省 30s）与 send / stop（缺省 15s）。
+    // 注入 400ms 而不是更小：转发要走 hub → W 的真实 socket 往返、W 收到才算「已转发」，重负载下
+    // 这一段可能超过一两百毫秒——定时器先到会让 callAwaitForward 误判成「hub 未转发即应答」（假红）。
+    const server2 = createHubServer({ db, identity, dataDir, sessionForwardTimeoutMs: 400 });
     const wsUrl2 = (await server2.listen(0, '127.0.0.1')).replace(/^http/, 'ws') + '/ws';
     try {
       const l = await connect('timeout-leader', PROTOCOL_VERSION, wsUrl2);
@@ -706,6 +708,43 @@ describe('挂起项结算（直接驱动 SessionRouter，真库 + 桩 socket）'
     router.acceptSessionRes(target, { v: 1, kind: 'res', id: fwd.id, method: RPC.session.send, ok: true, payload: { dup: true } });
     // 未知 id 的 res → 静默忽略
     router.acceptSessionRes(target, { v: 1, kind: 'res', id: randomUUID(), method: RPC.session.send, ok: true, payload: null });
+  });
+
+  it('同一会话两条在途、应答乱序到达，各回各家（按转发 id 对账，不按会话、不按到达顺序）', async () => {
+    const { SessionRouter } = await import('../src/session');
+    const caller = 'unit-order-caller';
+    const target = 'unit-order-target';
+    const sessionId = 'sess-order';
+    seedDelegation(caller, target, sessionId);
+    const { registry, sent } = stubTarget(target);
+    const router = new SessionRouter(db, registry);
+    const ctx = { db, registry, nodeId: caller };
+
+    // 同一会话、同一目标的两条在途：一条 events、一条 send（方法不同，对账只认转发 id）
+    const p1 = router.handleSession(ctx, RPC.session.events, { targetNodeId: target, sessionId, afterSeq: 0, limit: 10 });
+    const p2 = router.handleSession(ctx, RPC.session.send, { targetNodeId: target, sessionId, body: 'hi', clientMessageId: 'c-order' });
+    expect(sent).toHaveLength(2);
+    const [f1, f2] = sent as [RequestEnvelope, RequestEnvelope];
+    expect(f1.method).toBe(RPC.session.events);
+    expect(f2.method).toBe(RPC.session.send);
+    expect(f1.id).not.toBe(f2.id);
+    // 目标还没应答：两条都挂起
+    expect(await Promise.race([p1.then(() => 'settled'), settle(30).then(() => 'pending')])).toBe('pending');
+    expect(await Promise.race([p2.then(() => 'settled'), settle(30).then(() => 'pending')])).toBe('pending');
+
+    // 乱序：先回第二条（send），再回第一条（events，带错误）——每条应筘认领的是自己那条转发
+    router.acceptSessionRes(target, { v: 1, kind: 'res', id: f2.id, method: RPC.session.send, ok: true, payload: { accepted: true, mode: 'turn' } });
+    expect(await p2).toEqual({ ok: true, payload: { accepted: true, mode: 'turn' } });
+    // 第一条此刻仍挂起（send 的应答没有被误记到 events 上）
+    expect(await Promise.race([p1.then(() => 'settled'), settle(30).then(() => 'pending')])).toBe('pending');
+    router.acceptSessionRes(target, { v: 1, kind: 'res', id: f1.id, method: RPC.session.events, ok: false, payload: { code: 'not_found', message: '会话不存在' } });
+    expect(await p1).toEqual({ ok: false, error: { code: 'not_found', message: '会话不存在' } });
+
+    // 两条都结算完：同一 id 再回一次 → 静默忽略（不抛、不改写已结算的结果）
+    router.acceptSessionRes(target, { v: 1, kind: 'res', id: f2.id, method: RPC.session.send, ok: true, payload: { accepted: true, mode: 'steer' } });
+    router.acceptSessionRes(target, { v: 1, kind: 'res', id: f1.id, method: RPC.session.events, ok: true, payload: { pageMaxSeq: 99 } });
+    expect(await p2).toEqual({ ok: true, payload: { accepted: true, mode: 'turn' } });
+    expect(await p1).toEqual({ ok: false, error: { code: 'not_found', message: '会话不存在' } });
   });
 
   it('注册表里没有目标 → 即时 node_offline「目标节点不在线」（不占超时窗）；forwardTimeoutMs 注入同时覆盖 events 与 send 两类超时', async () => {

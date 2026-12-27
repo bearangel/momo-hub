@@ -3,7 +3,7 @@
 // SESSION_RPC 增 session.send/session.stop/session.events（发起方→hub→目标节点定向转发：控制两线 +
 // events 分页拉取）+ SessionFromNode {fromNodeId?}（hub 转发权威置位，覆盖客户端携带值）+
 // SessionSendReq/Res、SessionStopReq/Res、SessionEventsReq/Res、SessionEventWire、SessionMessageHead
-// （bodyTruncated?）、SessionRemoteAgent + 九个线上上限常量（SEND_BODY 32KiB / EVENTS_PAGE 500 条·2MiB·
+// （bodyTruncated?）、SessionRemoteAgent + 七个线上上限常量（SEND_BODY 32KiB / EVENTS_PAGE 500 条·2MiB·
 // 信封 2.5MiB / HEAD_BODY 512KiB / EVENT_WIRE 2MiB / AGENTS 64）+ 转发超时两常量（events 30s、
 // send·stop 15s）+ METHOD_REQUIRED_MINOR 三方法登记 15（低版本调用方由分发守卫回
 // unsupported_method{requiredMinor:15}，既有条目零改动由快照锁钉住）。studio 镜像 hub/session-wire.ts

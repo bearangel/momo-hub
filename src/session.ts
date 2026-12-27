@@ -21,10 +21,6 @@ export const SESSION_HEAD_BODY_MAX = 512 * 1024;
 export const SESSION_EVENT_WIRE_MAX = 2 * 1024 * 1024;
 /** session.events 应答里成员清单的条数上限（超出截断）。 */
 export const SESSION_AGENTS_MAX = 64;
-/** hub 转发 session.events 的缺省超时（目标挂起不答的兜底结算；studio 引擎的请求超时按它推导）。 */
-export const SESSION_EVENTS_FORWARD_TIMEOUT_MS = 30_000;
-/** hub 转发 session.send / session.stop 的缺省超时（同上兜底结算）。 */
-export const SESSION_CONTROL_FORWARD_TIMEOUT_MS = 15_000;
 
 export interface SessionRemoteAgent { slug: string; name: string; isLeader: boolean; modelName: string | null }
 
@@ -53,3 +49,9 @@ export interface SessionEventsRes {
   /** 本页返回的原始行（截断之后、清洗之前）的最大序号；空页为 0 */
   pageMaxSeq: number;
 }
+
+// ── 转发超时（设计稿 §5.4，非 §4.2 的线上契约——排在 §4.2 的常量与类型之后）──
+/** hub 转发 session.events 的缺省超时（目标挂起不答的兜底结算；studio 引擎的请求超时按它推导）。 */
+export const SESSION_EVENTS_FORWARD_TIMEOUT_MS = 30_000;
+/** hub 转发 session.send / session.stop 的缺省超时（同上兜底结算）。 */
+export const SESSION_CONTROL_FORWARD_TIMEOUT_MS = 15_000;

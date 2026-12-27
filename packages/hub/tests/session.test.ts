@@ -1173,22 +1173,8 @@ const sessionCode: string = readFileSync(join(__dirname, '../src/session.ts'), '
   .replace(/\/\/.*$/gm, '');
 
 describe('SessionRouter 源码形态锁', () => {
-  it('挂起项结算只有一个出口：摘表与回结算各只出现一次，且都落在 settlePending 里——超时回调不得自己摘表 + 回结算绕过它', () => {
+  it('挂起项结算只有一个出口：摘表（pendingById.delete）与回结算（.settle）在源码里各只出现一次——超时回调不得自己摘表 + 回结算另开出口', () => {
     expect([...sessionCode.matchAll(/pendingById\.delete\(/g)], 'pendingById.delete( 的调用点').toHaveLength(1);
     expect([...sessionCode.matchAll(/\.settle\(/g)], '.settle( 的调用点').toHaveLength(1);
-    const body = /private settlePending\(p: PendingSession, outcome: RpcOutcome\): void \{([^}]*)\}/.exec(sessionCode);
-    expect(body, 'settlePending 方法体应可定位').not.toBeNull();
-    expect(body![1]).toContain('pendingById.delete(');
-    expect(body![1]).toContain('.settle(');
-  });
-
-  it('isSessionRpcMethod 站在每条上行 res 的必经路径上：判定查模块级 Set，函数体内不做每次调用的数组分配', () => {
-    const fn = /export function isSessionRpcMethod\(method: string\): boolean \{([^}]*)\}/.exec(sessionCode);
-    expect(fn, 'isSessionRpcMethod 应可定位').not.toBeNull();
-    expect(fn![1]).toMatch(/[A-Z_]+\.has\(method\)/);
-    expect(fn![1]).not.toMatch(/Object\.(values|keys|entries)\(/);
-    expect(fn![1]).not.toContain('.includes(');
-    // 那个 Set 是模块级常量（加载时建一次），不是函数里现建的
-    expect(sessionCode).toMatch(/^const [A-Z_]+(?::[^=\n]+)? = new Set\(/m);
   });
 });

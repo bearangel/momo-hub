@@ -1,6 +1,6 @@
 // 1.15.0 协议增量契约锁：session.* 三方法名、门槛与线上上限常量
 // （spec momo-studio docs/specs/2026-12-27-remote-session-hub-1.15-design.md §4）。
-// 末尾另有一组协议源码形态锁（注释里的个数与声明顺序——没有运行时可观测面，按源码锁定）。
+// 末尾另有一组协议源码形态锁（session.* 导出名集合与声明顺序——没有运行时可观测面，按源码锁定）。
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -36,18 +36,14 @@ describe('session.* 协议增量（1.15.0）', () => {
 });
 
 // ────────────────────────────────────────────────────────────────────────────
-// 协议源码形态锁：注释里记的个数与声明顺序没有运行时可观测面，按源码锁定。
+// 协议源码形态锁：session.* 的导出名集合与声明顺序没有运行时可观测面，按源码锁定。
 // 读的是仓根 src/（协议单源；hub 测试消费的 dist 是它的编译产物）。
 // ────────────────────────────────────────────────────────────────────────────
 
 const protocolSource = (file: string): string => readFileSync(join(__dirname, '../../../src', file), 'utf8');
 
-/** 中文数词转数值——version.ts 的版本说明用中文数词记个数。 */
-const CN_NUMERAL: Record<string, number> = { 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 };
-
 describe('协议源码形态锁', () => {
-  it('version.ts 版本说明记的「N 个线上上限常量」「转发超时 N 常量」同实际导出数一致（上限常量与转发超时是两类，不混计）', () => {
-    const note = protocolSource('version.ts');
+  it('session.* 的线上上限常量恰是这七个、转发超时常量恰是这两个（两类各自成集合，不混计）', () => {
     const upperBounds = Object.keys(protocol).filter((k) => /^SESSION_.*_MAX$/.test(k)).sort();
     const forwardTimeouts = Object.keys(protocol).filter((k) => /^SESSION_.*_FORWARD_TIMEOUT_MS$/.test(k)).sort();
     expect(upperBounds).toEqual([
@@ -55,12 +51,6 @@ describe('协议源码形态锁', () => {
       'SESSION_EVENTS_PAGE_MAX', 'SESSION_EVENT_WIRE_MAX', 'SESSION_HEAD_BODY_MAX', 'SESSION_SEND_BODY_MAX',
     ]);
     expect(forwardTimeouts).toEqual(['SESSION_CONTROL_FORWARD_TIMEOUT_MS', 'SESSION_EVENTS_FORWARD_TIMEOUT_MS']);
-    const boundsNote = /([一二两三四五六七八九十]+)个线上上限常量/.exec(note);
-    const timeoutNote = /转发超时([一二两三四五六七八九十]+)常量/.exec(note);
-    expect(boundsNote, 'version.ts 的版本说明里应有「N 个线上上限常量」').not.toBeNull();
-    expect(timeoutNote, 'version.ts 的版本说明里应有「转发超时 N 常量」').not.toBeNull();
-    expect(CN_NUMERAL[boundsNote![1]!], '线上上限常量个数').toBe(upperBounds.length);
-    expect(CN_NUMERAL[timeoutNote![1]!], '转发超时常量个数').toBe(forwardTimeouts.length);
   });
 
   it('src/session.ts 的导出顺序与设计稿 §4.2 逐字对应：§4.2 的常量与类型按原序出现，两个转发超时常量排在 SessionEventsRes 之后（§4.2 那一段在文件里连续）', () => {

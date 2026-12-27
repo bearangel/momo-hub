@@ -21,7 +21,8 @@
 //    本 handler 的授权 SQL）；目标连接 minor < 15 由转发前的目标版本门回 node_unsupported
 //    （照 delegations.handleAnswer 对目标 worker 的复核写法），不转发。
 // 6) 日志（§5.6）：授权失败 / 目标版本不足 / 超时 / 离线结算各一条 warn，字段只带 method /
-//    callerNodeId / targetNodeId / sessionId——不带正文与事件载荷；成功路径不记。
+//    callerNodeId / targetNodeId / sessionId（目标版本不足那条另带 targetProtoVer——目标连接 hello
+//    上报的协议版本，非敏感）——不带正文与事件载荷；成功路径不记。
 import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import {
@@ -161,7 +162,8 @@ export class SessionRouter {
       const requiredMinor = METHOD_REQUIRED_MINOR[method] ?? SESSION_RPC_REQUIRED_MINOR;
       const targetMinor = minorOf(targetConn.peerProtoVer);
       if (targetMinor === null || targetMinor < requiredMinor) {
-        logger.warn('会话转发被拒：目标节点协议过旧', { method, callerNodeId, targetNodeId, sessionId });
+        // targetProtoVer = 目标连接 hello 上报的协议版本（排障用，非敏感）——只有这一条 warn 带
+        logger.warn('会话转发被拒：目标节点协议过旧', { method, callerNodeId, targetNodeId, sessionId, targetProtoVer: targetConn.peerProtoVer });
         return Promise.resolve({
           ok: false,
           error: err('node_unsupported', `目标节点协议版本 ${targetConn.peerProtoVer} 过低（需 1.${requiredMinor} 及以上），无法访问远端会话`),

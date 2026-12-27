@@ -1121,7 +1121,7 @@ describe('挂起项结算（直接驱动 SessionRouter，真库 + 桩 socket）'
     }
   });
 
-  it('目标协议过旧的 warn 同样只带四个字段、不带载荷（§5.6 四条 warn 里的第四条；请求没有转发出去）', async () => {
+  it('目标协议过旧的 warn 带四个字段加 targetProtoVer（= 目标 hello 上报的版本）、不带载荷（§5.6 四条 warn 里的第四条；请求没有转发出去）', async () => {
     const { SessionRouter } = await import('../src/session');
     const bodySecret = `BODY-SECRET-${randomUUID()}`;
     const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
@@ -1140,8 +1140,11 @@ describe('挂起项结算（直接驱动 SessionRouter，真库 + 桩 socket）'
       expect(sent).toHaveLength(0); // 没转发——正文没出 hub
       const gateWarns = warn.mock.calls.filter(([msg]) => typeof msg === 'string' && msg.includes('协议过旧'));
       expect(gateWarns).toHaveLength(1);
-      expect(Object.keys(gateWarns[0]![1] as Record<string, unknown>).sort())
-        .toEqual(['callerNodeId', 'method', 'sessionId', 'targetNodeId']);
+      const gateMeta = gateWarns[0]![1] as Record<string, unknown>;
+      // 字段集恰是 §5.6 的四个 + targetProtoVer（目标连接 hello 上报的协议版本，非敏感）
+      expect(Object.keys(gateMeta).sort())
+        .toEqual(['callerNodeId', 'method', 'sessionId', 'targetNodeId', 'targetProtoVer']);
+      expect(gateMeta.targetProtoVer).toBe('1.14.0');
       expect(JSON.stringify(warn.mock.calls)).not.toContain(bodySecret);
     } finally {
       warn.mockRestore();

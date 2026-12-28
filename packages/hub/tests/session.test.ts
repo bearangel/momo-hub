@@ -881,6 +881,44 @@ describe('离线与超时', () => {
     c.w.ws.close(); c.x.ws.close();
   });
 
+  // 整分支终审修复波 H2：session.ts 头注释第 4 条声明的行为此前没有用例——请求方断开时挂起项
+  // 结算并丢弃结果，「res 写向的是已断开的那条 socket，不泄漏给同 nodeId 重连后的另一条连接」。
+  // 真 socket 多客户端夹具：L 的在途请求已转发到 W（不答）→ L 断开 → 以同名重连（enrollNode 对
+  // 已存在的节点名复用 nodeId）→ W 的迟到应答到达 hub → 新连接什么也收不到；对照：新连接自己
+  // 发起的一次往返照常收到（证明「收不到」不是连接坏了）。
+  it('调用方以同 nodeId 重连：旧连接的在途应答到达 → 新连接收不到（不泄漏给同 nodeId 的另一条连接）；新连接自己的往返照常', async () => {
+    const g = await setupLfGroup('recon');
+    const run = await delegateAndRun(g.l, g.w, g.groupId, 'recon');
+    const oldL = g.l;
+    // 旧连接：请求已转发到 W——故意不答，然后断开
+    const { env, fwd } = await callAwaitForward(oldL, g.w, RPC.session.events, eventsReq(g.w, run.sessionId, { limit: 50 }));
+    oldL.ws.terminate();
+    // 等 hub 处理完这次断开（广播 node.offline 之前挂起项已结算、结果写向已断开的那条 socket）
+    await g.w.next((e) => e.kind === 'evt' && e.method === EVT.nodeOffline
+      && (e.payload as { nodeId: string }).nodeId === oldL.nodeId);
+
+    // 以同名重连 → 同 nodeId（夹具前提）
+    const newL = await connect('recon-leader');
+    expect(newL.nodeId).toBe(oldL.nodeId);
+    // 类型守卫：只收 res 信封（Envelope 联合上没有 id——仓的 typecheck 不扫 tests/，这里自己收窄）
+    const sessionRes = (c: Client): ResponseEnvelope[] =>
+      c.inbox.filter((e): e is ResponseEnvelope => e.kind === 'res' && SESSION_METHODS.includes(e.method));
+    expect(sessionRes(newL)).toHaveLength(0);
+
+    // 旧连接的在途应答此时到达：挂起项已不在表上 → 静默忽略，新连接什么也收不到
+    replyTarget(g.w, fwd, true, { pageMaxSeq: 999, late: true });
+    await settle();
+    expect(sessionRes(newL)).toHaveLength(0);
+    expect(newL.inbox.filter((e) => e.kind === 'res' && e.id === env.id)).toHaveLength(0);
+
+    // 对照：新连接自己发起的一次往返照常收到——且收到的是这一次的应答（不是旧连接那条）
+    await eventsRoundTrip(newL, g.w, run.sessionId, 7);
+    expect(sessionRes(newL)).toHaveLength(1);
+    expect(sessionRes(newL)[0]!.id).not.toBe(env.id);
+
+    newL.ws.close(); g.w.ws.close(); g.x.ws.close();
+  });
+
   it('超时：W 不应答 → L 收到 internal「目标节点响应超时」（forwardTimeoutMs 调小）', async () => {
     // 第二个 hub 实例：sessionForwardTimeoutMs 注入同时覆盖 events（缺省 30s）与 send / stop（缺省 15s）。
     // 注入 400ms 而不是更小：转发要走 hub → W 的真实 socket 往返、W 收到才算「已转发」，重负载下

@@ -188,13 +188,15 @@ describe('minorOf / protocolSupports 矩阵', () => {
     for (const [method, minor] of entries) {
       expect(minor, `方法 ${method}`).toBe(explicit[method] ?? 2);
     }
-    // 现存方法面全量登记（含私有上行 view.consent/view.tail 与 M3.2 两新方法）
+    // 现存方法面全量登记（含私有上行 view.consent/view.tail、M3.2 两新方法，与 1.15.0 的 session.* 三方法——
+    // 三方法的行为锁在 protocol-session.test.ts，这里只是让「全量」名副其实：整分支终审修复波 H1）
     for (const method of [
       RPC.hello, RPC.ping,
       ...Object.values(RPC.group),
       ...Object.values(RPC.workspace),
       ...Object.values(RPC.task),
       ...Object.values(RPC.view),
+      ...Object.values(RPC.session),
       'view.consent', 'view.tail',
     ]) {
       expect(METHOD_REQUIRED_MINOR[method], `方法 ${method}`).toBe(explicit[method] ?? 2);

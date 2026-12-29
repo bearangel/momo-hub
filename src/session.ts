@@ -48,6 +48,12 @@ export interface SessionEventsRes {
   events: SessionEventWire[]; messages: SessionMessageHead[]; agents: SessionRemoteAgent[]; hasMore: boolean;
   /** 本页推进游标的序号：没丢事件时为原始行（截断之后、清洗之前）的最大序号；丢了尾部事件时为最后一个返回事件对应的原始序号；空页为 0 */
   pageMaxSeq: number;
+  /**
+   * 子节点装配完这一页后的时钟（毫秒整数；studio 远端会话设计 2026-12-25 附录 C「时钟偏移校正」）。
+   * hub 不读、不校验、原样透传（§5.4 不校验应答）；旧子节点不带。主节点按往返中点估对端时钟偏移，
+   * 把镜像行的 created_at 换算到本机时间帧——两台主机时钟不一致时副本仍按真实先后排序。
+   */
+  peerNow?: number;
 }
 
 // ── 转发超时（设计稿 §5.4，非 §4.2 的线上契约——排在 §4.2 的常量与类型之后）──

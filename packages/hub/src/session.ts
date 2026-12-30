@@ -25,8 +25,8 @@
 //    五个：目标 res 对账 / 超时（events 缺省 30 秒、send·stop·open 缺省 15 秒 → internal「目标节点
 //    响应超时」）/ sendTo 判离线（node_offline，不占超时窗）/ 节点断开·目标（node_offline）/
 //    节点断开·调用方（同样结算并丢弃结果——res 写向的是已断开的那条 socket，不泄漏给同 nodeId
-//    重连后的另一条连接）。session.open 成功应答时先写 session_owners 再结算挂起项（§4.2：
-//    保证主节点拿到应答后紧接着的 session.send 已能过授权——落行在应答送达调用方之前完成）。
+//    重连后的另一条连接）。session.open 成功应答时结算挂起项后在应答写出前落行（微任务）：
+//    INSERT 早于应答与任何节点的下一条消息——主节点拿到应答后紧接着的 session.send 已能过授权。
 // 5) 版本两道闸、两个码（§5.3）：调用方 minor < 该方法门槛由分发层守卫回 unsupported_method
 //    （协议包 METHOD_REQUIRED_MINOR；session.* 不进 LEADER_ONLY_METHODS——与 task.steer 同例，
 //    权限锚在本 handler 的授权 SQL / 组与角色校验）；目标连接 minor < 门槛由转发前的目标版本门回
@@ -451,8 +451,9 @@ export class SessionRouter {
    * not_found / 平行组·非组长·任一方不在组 forbidden——session.* 不进 LEADER_ONLY_METHODS，
    * 权限锚在本 handler）→ viewConsentOf（目标已关闭本组查看即 forbidden——不白跑一趟子节点，
    * 否则会建得成、此后 session.events 恒 forbidden）→ 目标版本门（minor ≥ 16，不足
-   * node_unsupported）→ 换 id 转发（CONTROL 超时 15 秒）→ 子节点成功应答时先写 session_owners
-   * 再结算挂起项（§4.2 顺序，见类头注释第 4 条）。失败应答不落行。不做幂等（设计稿 §2：
+   * node_unsupported）→ 换 id 转发（CONTROL 超时 15 秒）→ 子节点成功应答：结算挂起项后在
+   * 应答写出前落行（微任务，见类头注释第 4 条）——INSERT 早于应答与任何节点的下一条消息。
+   * 失败应答不落行。不做幂等（设计稿 §2：
    * 主节点每次点击都换新 id、hub 不存应答、客户端不重试）。
    */
   private async handleOpen(ctx: GroupHandlerContext, payload: unknown): Promise<RpcOutcome> {
@@ -518,9 +519,11 @@ export class SessionRouter {
   /**
    * session.intervene RPC（§4.2 会话级人工请求上报，执行节点 → hub）：授权（会话锚，方向
    * 相反——调用方须是该会话的执行节点，payload.ownerNodeId 须等于登记的发起方）→ 按
-   * interventionId 三态：不存在 → 插入 pending；同会话仍 pending → 幂等重投（事件照发——
-   * 所有者重连对账窗口里的收敛，裁定⑤同款）；同会话已答 → accepted:false 带 answer（让子
-   * 节点把答案补上，不走错误码）；跨会话 → conflict。随后给所有者定向 session.intervention
+   * interventionId 分状态：不存在 → 插入 pending；同会话仍 pending → 幂等重投（事件照发——
+   * 发的是库里已落账的那一行，与 session.interventions 的投影一致，重投载荷换了措辞不放大）；
+   * 同会话已答 → accepted:false 带 answer（让子节点把答案补上，不走错误码）；其它终态
+   *（cancelled / expired / superseded）→ intervention_stale（与任务干预路径同名，行不动、
+   * 事件不发）；跨会话 → conflict。随后给所有者定向 session.intervention
    * 事件——所有者在线 delivered:true、离线 delivered:false（行留在表里，等所有者重连经
    * session.interventions 对账）。不挂起、不等子节点确认。
    */
@@ -544,12 +547,20 @@ export class SessionRouter {
     if (existing !== undefined && existing.session_id !== sessionId) {
       return { ok: false, error: err('conflict', 'interventionId 已归属其他会话，不可跨会话复用') };
     }
-    if (existing !== undefined && existing.status !== 'pending') {
+    if (existing !== undefined && existing.status === 'answered') {
       // 同会话已答：答案随应答带回（子节点补上本地状态），事件不再发——答案就在这条 res 里。
       const answer: InterventionAnswer = existing.answer_json !== null ? JSON.parse(existing.answer_json) as InterventionAnswer : {};
       return { ok: true, payload: { accepted: false, delivered: false, disposition: 'answered', answer } };
     }
+    if (existing !== undefined && existing.status !== 'pending') {
+      // cancelled / expired / superseded 等终态行：重投无意义——与任务干预路径同名拒绝
+      //（intervention_stale），行不动、事件不发。
+      return { ok: false, error: err('intervention_stale', `干预请求已处于 ${existing.status} 态，不可重复上报`) };
+    }
     const now = Date.now();
+    // 事件载荷：首投用本次解析产物，幂等重投用库里已落账的那一行（与 session.interventions
+    // 投影一致——重投载荷与首投不同的字段不放大，所有者收到的恒是已落账内容）。
+    let outbound: InterventionRequest = intervention;
     if (existing === undefined) {
       // payload_json 按 delegations.toInterventionRecord 的内容字段口径存
       // runNo/title/prompt/payload/options/deadlineAt——id/kind 有专属列，投影侧合并还原
@@ -566,10 +577,24 @@ export class SessionRouter {
         VALUES (?, ?, ?, 'pending', ?, NULL, NULL, NULL, ?, ?)`)
         .run(intervention.interventionId, sessionId, intervention.kind, contentJson, now, now);
       logger.info('会话干预已落行', { sessionId, interventionId: intervention.interventionId, kind: intervention.kind, byNode: ctx.nodeId });
+    } else {
+      const stored = toSessionInterventionRecord(
+        this.db.prepare('SELECT * FROM session_interventions WHERE id = ?').get(intervention.interventionId) as SessionInterventionRow,
+      );
+      outbound = {
+        interventionId: stored.interventionId,
+        runNo: stored.runNo,
+        kind: stored.kind,
+        title: stored.title,
+        prompt: stored.prompt,
+        ...(stored.payload !== undefined ? { payload: stored.payload } : {}),
+        ...(stored.options !== undefined ? { options: stored.options } : {}),
+        ...(stored.deadlineAt !== undefined ? { deadlineAt: stored.deadlineAt } : {}),
+      };
     }
     const sent = await this.registry.sendTo(anchor.owner_node_id, {
       v: 1, kind: 'evt', method: EVT.sessionIntervention,
-      payload: { sessionId, intervention } satisfies SessionInterventionEvent,
+      payload: { sessionId, intervention: outbound } satisfies SessionInterventionEvent,
     });
     if (sent === 'offline') logger.info('会话干预通知未送达（所有者离线）', { sessionId, interventionId: intervention.interventionId });
     return { ok: true, payload: { accepted: true, delivered: sent !== 'offline' } };

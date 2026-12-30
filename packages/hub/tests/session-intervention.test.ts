@@ -261,6 +261,46 @@ describe('session.intervene 上报与事件', () => {
     expect(conflict.code).toBe('conflict');
     l.ws.close(); w.ws.close();
   });
+
+  it('幂等重投发的是库里的行：重投载荷换了措辞，所有者收到的仍是首投内容（与 session.interventions 投影一致）', async () => {
+    const { l, w, groupId } = await setupLfGroup('iv-resend');
+    const sessionId = await openDirectSession(l, w, groupId, 'iv-resend');
+    const intervention = mkIntervention(); // title「写入授权」/ prompt 原文
+    expectOk(await callRpc(w, RPC.session.intervene, { groupId, ownerNodeId: l.nodeId, sessionId, intervention }));
+    await l.next((e) => e.kind === 'evt' && e.method === EVT.sessionIntervention);
+
+    // 重投：同 id、合法形状，title / prompt 换成别的说法——事件载荷必须是库里那一行
+    const again = resPayload(await callRpc(w, RPC.session.intervene, {
+      groupId, ownerNodeId: l.nodeId, sessionId,
+      intervention: { ...intervention, title: '换了个说法', prompt: '重投时的措辞' },
+    }));
+    expect(again).toEqual({ accepted: true, delivered: true });
+    const evt = await l.next((e) => e.kind === 'evt' && e.method === EVT.sessionIntervention);
+    expect(evt.payload).toEqual({ sessionId, intervention }); // 首投内容，不是重投载荷
+    const list = resPayload(await callRpc(l, RPC.session.interventions, { groupId, sessionId })) as { interventions: Array<Record<string, unknown>> };
+    expect(list.interventions).toHaveLength(1);
+    expect(list.interventions[0]!.title).toBe(intervention.title);
+    expect(list.interventions[0]!.prompt).toBe(intervention.prompt);
+    l.ws.close(); w.ws.close();
+  });
+
+  it('非 answered 的终态行重投 → intervention_stale（与任务干预路径同名；行不动、事件不发）', async () => {
+    const { l, w, groupId } = await setupLfGroup('iv-stale');
+    const sessionId = await openDirectSession(l, w, groupId, 'iv-stale');
+    const intervention = mkIntervention();
+    expectOk(await callRpc(w, RPC.session.intervene, { groupId, ownerNodeId: l.nodeId, sessionId, intervention }));
+    await l.next((e) => e.kind === 'evt' && e.method === EVT.sessionIntervention);
+    db.prepare("UPDATE session_interventions SET status = 'cancelled', updated_at = ? WHERE id = ?").run(Date.now(), intervention.interventionId);
+
+    const r = await callRpc(w, RPC.session.intervene, { groupId, ownerNodeId: l.nodeId, sessionId, intervention });
+    const e = errOf(r);
+    expect(e.code).toBe('intervention_stale');
+    expect(e.message).toContain('cancelled');
+    await settle();
+    expect(l.inbox.filter((evt) => evt.kind === 'evt' && evt.method === EVT.sessionIntervention)).toHaveLength(1); // 无新事件
+    expect(ivRow(intervention.interventionId)?.status).toBe('cancelled'); // 行不动
+    l.ws.close(); w.ws.close();
+  });
 });
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -463,6 +503,69 @@ describe('干预三方法授权方向', () => {
     const list = resPayload(await callRpc(l, RPC.session.interventions, { groupId, sessionId })) as { interventions: Array<Record<string, unknown>> };
     expect(list.interventions).toHaveLength(0); // 已 answered——只列 pending
     l.ws.close(); w.ws.close(); x.ws.close();
+  });
+
+  it('干预锚退组收回：组长（所有者）退组后 session.interventions / session.answer → forbidden；执行节点退组后 session.intervene → forbidden（锚的四个 group_members EXISTS 是决定分支——归属行留作历史 ≠ 授权留作历史）', async () => {
+    // ① 所有者 L 退组（transfer 后 leave）：退组前 interventions / answer 正向对照
+    const a = await setupLfGroup('ancleave-l');
+    const sessionIdA = await openDirectSession(a.l, a.w, a.groupId, 'ancleave-l');
+    const ivA = mkIntervention();
+    expectOk(await callRpc(a.w, RPC.session.intervene, { groupId: a.groupId, ownerNodeId: a.l.nodeId, sessionId: sessionIdA, intervention: ivA }));
+    await a.l.next((e) => e.kind === 'evt' && e.method === EVT.sessionIntervention);
+    const listOk = resPayload(await callRpc(a.l, RPC.session.interventions, { groupId: a.groupId, sessionId: sessionIdA })) as { interventions: unknown[] };
+    expect(listOk.interventions).toHaveLength(1);
+    expect(resPayload(await callRpc(a.l, RPC.session.answer, {
+      groupId: a.groupId, targetNodeId: a.w.nodeId, sessionId: sessionIdA, interventionId: ivA.interventionId, answer: { decision: 'approve' },
+    })).disposition).toBe('answered');
+    await a.w.next((e) => e.kind === 'evt' && e.method === EVT.sessionInterventionAnswered);
+    expectOk(await callRpc(a.l, RPC.group.transfer, { groupId: a.groupId, toNodeId: a.w.nodeId }));
+    expectOk(await callRpc(a.l, RPC.group.leave, { groupId: a.groupId }));
+    expect(errOf(await callRpc(a.l, RPC.session.interventions, { groupId: a.groupId, sessionId: sessionIdA })).code).toBe('forbidden');
+    expect(errOf(await callRpc(a.l, RPC.session.answer, {
+      groupId: a.groupId, targetNodeId: a.w.nodeId, sessionId: sessionIdA, interventionId: ivA.interventionId, answer: { decision: 'approve' },
+    })).code).toBe('forbidden');
+
+    // ② 执行节点 W 退组（非组长直接退）：退组前 intervene 正向对照
+    const b = await setupLfGroup('ancleave-w');
+    const sessionIdB = await openDirectSession(b.l, b.w, b.groupId, 'ancleave-w');
+    const ivB = mkIntervention();
+    expectOk(await callRpc(b.w, RPC.session.intervene, { groupId: b.groupId, ownerNodeId: b.l.nodeId, sessionId: sessionIdB, intervention: ivB }));
+    await b.l.next((e) => e.kind === 'evt' && e.method === EVT.sessionIntervention);
+    expectOk(await callRpc(b.w, RPC.group.leave, { groupId: b.groupId }));
+    const denied = errOf(await callRpc(b.w, RPC.session.intervene, { groupId: b.groupId, ownerNodeId: b.l.nodeId, sessionId: sessionIdB, intervention: ivB }));
+    expect(denied.code).toBe('forbidden');
+    expect(denied.message).toBe('仅该远端会话的执行节点可上报人工请求');
+    a.l.ws.close(); a.w.ws.close(); a.x.ws.close();
+    b.l.ws.close(); b.w.ws.close(); b.x.ws.close();
+  });
+
+  it('干预锚退组收回（账本源）：执行节点退组后 session.intervene → forbidden（账本支 target-EXISTS 是决定分支——发起方仍在组，仅执行节点退出）', async () => {
+    // 两个端点分开设组：同组里两端先后退组会让两个 EXISTS 同时失效、变异分不出是谁在挡——
+    // 每条只退一个端点，保证被变异的那个 EXISTS 是锚不命中的唯一原因。
+    const g = await setupLfGroup('ancleave-ledger-w');
+    const { sessionId } = await delegateAndRun(g.l, g.w, g.groupId, 'ancleave-ledger-w');
+    const iv = mkIntervention();
+    expectOk(await callRpc(g.w, RPC.session.intervene, { groupId: g.groupId, ownerNodeId: g.l.nodeId, sessionId, intervention: iv }));
+    await g.l.next((e) => e.kind === 'evt' && e.method === EVT.sessionIntervention);
+    expectOk(await callRpc(g.w, RPC.group.leave, { groupId: g.groupId }));
+    const denied = errOf(await callRpc(g.w, RPC.session.intervene, { groupId: g.groupId, ownerNodeId: g.l.nodeId, sessionId, intervention: iv }));
+    expect(denied.code).toBe('forbidden');
+    expect(denied.message).toBe('仅该远端会话的执行节点可上报人工请求');
+    g.l.ws.close(); g.w.ws.close(); g.x.ws.close();
+  });
+
+  it('干预锚退组收回（账本源）：发起方退组后 session.interventions → forbidden（账本支 by-EXISTS 是决定分支——执行节点仍在组，仅发起方退出）', async () => {
+    const g = await setupLfGroup('ancleave-ledger-l');
+    const { sessionId } = await delegateAndRun(g.l, g.w, g.groupId, 'ancleave-ledger-l');
+    const iv = mkIntervention();
+    expectOk(await callRpc(g.w, RPC.session.intervene, { groupId: g.groupId, ownerNodeId: g.l.nodeId, sessionId, intervention: iv }));
+    await g.l.next((e) => e.kind === 'evt' && e.method === EVT.sessionIntervention);
+    const listOk = resPayload(await callRpc(g.l, RPC.session.interventions, { groupId: g.groupId, sessionId })) as { interventions: unknown[] };
+    expect(listOk.interventions).toHaveLength(1); // 对照：双方在组时照常
+    expectOk(await callRpc(g.l, RPC.group.transfer, { groupId: g.groupId, toNodeId: g.w.nodeId })); // 多成员组长须先转移
+    expectOk(await callRpc(g.l, RPC.group.leave, { groupId: g.groupId }));
+    expect(errOf(await callRpc(g.l, RPC.session.interventions, { groupId: g.groupId, sessionId })).code).toBe('forbidden');
+    g.l.ws.close(); g.w.ws.close(); g.x.ws.close();
   });
 });
 

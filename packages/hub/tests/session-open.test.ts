@@ -218,8 +218,9 @@ describe('session.open 转发与归属登记', () => {
     expect(r.kind === 'res' && r.ok && r.id === env.id).toBe(true);
     expect(resPayload(r)).toEqual(openRes('sess-open-fwd'));
 
-    // 归属行：子节点成功应答先写 session_owners（应答送达调用方之前落库——本断言能成立即已先于 res）
-    await settle();
+    // 归属行：应答送达调用方（await 返回）时已在库——res 由 handler 返回之后才写出，
+    // 而落行在 handler 返回之前；「INSERT 早于应答写出」的精确锁在下方 viewConsentOf
+    // 直驱用例（acceptSessionRes 结算返回即断言行在库，不经 settle 宽限）。
     const rows = ownerRows('sess-open-fwd');
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({
@@ -306,6 +307,95 @@ describe('session.open 转发与归属登记', () => {
     const e = errOf(await callRpc(l, RPC.session.open, { groupId: 'ghost-group', targetNodeId: w.nodeId, workspaceName: 'ws-g', target: { agentSlug: 'dev' } }));
     expect(e.code).toBe('not_found');
     l.ws.close(); w.ws.close();
+  });
+});
+
+// ────────────────────────────────────────────────────────────────────────────
+// 授权负向（归属源 + open 的组长 / 成员闸）——session.test.ts 的「两源互不串」只覆盖
+// 账本源的方向反与第三方；本组补归属源的对应负向与退组收回、open 两道组闸的决定分支。
+// ────────────────────────────────────────────────────────────────────────────
+
+describe('授权负向（归属源 + open 组长 / 成员闸）', () => {
+  it('归属源方向反：执行节点 W 调 session.send 到自己执行、L 拥有的会话 → forbidden；第三方 x → forbidden（同码同文、零转发）', async () => {
+    const { l, w, x, groupId } = await setupLfGroup('ownrev');
+    const { fwd, res } = await callAwaitOpen(l, w, { groupId, targetNodeId: w.nodeId, workspaceName: 'ws-ownrev', target: { agentSlug: 'dev' } });
+    replyTarget(w, fwd, true, openRes('sess-ownrev'));
+    expectOk(await res);
+    const sendReq = (sessionId: string): Record<string, unknown> =>
+      ({ targetNodeId: w.nodeId, sessionId, body: 'hi', clientMessageId: 'c-ownrev' });
+
+    // 正向对照：所有者 L 照常转发并拿到应答（证明下方拒绝来自授权而不是链路）
+    const s = await callAwaitOpenSend(l, w, 'sess-ownrev');
+    replyTarget(w, s.fwd, true, { accepted: true, mode: 'turn' });
+    expect(resPayload(await s.res)).toEqual({ accepted: true, mode: 'turn' });
+    const reqsBefore = sessionReqs(w).length;
+
+    // 执行节点 W 自己调（方向反）→ forbidden——归属源同样只认登记的发起方
+    const stopAutoReject = autoRejectSessionReqs(w);
+    const byW = errOf(await callRpc(w, RPC.session.send, sendReq('sess-ownrev')));
+    expect(byW.code).toBe('forbidden');
+    expect(byW.message).toBe('仅该会话所属委派的发起方可访问');
+    // 第三方 x 调 → forbidden（同码同文）
+    const byX = errOf(await callRpc(x, RPC.session.send, sendReq('sess-ownrev')));
+    expect(byX.code).toBe('forbidden');
+    expect(byX.message).toBe(byW.message);
+    stopAutoReject();
+    await settle();
+    expect(sessionReqs(w)).toHaveLength(reqsBefore); // 拒绝发生在转发之前
+    l.ws.close(); w.ws.close(); x.ws.close();
+  });
+
+  it('归属源退组收回：组长（所有者）transfer 后退组，调 session.send → forbidden——归属行留作历史 ≠ 授权留作历史', async () => {
+    const { l, w, x, groupId } = await setupLfGroup('ownleave');
+    const { fwd, res } = await callAwaitOpen(l, w, { groupId, targetNodeId: w.nodeId, workspaceName: 'ws-ownleave', target: { agentSlug: 'dev' } });
+    replyTarget(w, fwd, true, openRes('sess-ownleave'));
+    expectOk(await res);
+    const sendRoundTrip = async (): Promise<void> => {
+      const s = await callAwaitOpenSend(l, w, 'sess-ownleave');
+      replyTarget(w, s.fwd, true, { accepted: true, mode: 'turn' });
+      expect(resPayload(await s.res)).toEqual({ accepted: true, mode: 'turn' });
+    };
+    await sendRoundTrip(); // 对照：退组前照常
+    const reqsBefore = sessionReqs(w).length; // open 转发 + 对照 send 各一条
+
+    expectOk(await callRpc(l, RPC.group.transfer, { groupId, toNodeId: w.nodeId })); // 多成员组组长须先转移
+    expectOk(await callRpc(l, RPC.group.leave, { groupId }));
+    const stopAutoReject = autoRejectSessionReqs(w);
+    const denied = errOf(await callRpc(l, RPC.session.send, { targetNodeId: w.nodeId, sessionId: 'sess-ownleave', body: 'hi', clientMessageId: 'c-ownleave-2' }));
+    stopAutoReject();
+    expect(denied.code).toBe('forbidden');
+    expect(denied.message).toBe('仅该会话所属委派的发起方可访问');
+    // 归属行仍在（留作历史），但授权已随成员关系收回
+    expect(ownerRows('sess-ownleave')).toHaveLength(1);
+    await settle();
+    expect(sessionReqs(w)).toHaveLength(reqsBefore); // 拒绝发生在转发之前
+    l.ws.close(); w.ws.close(); x.ws.close();
+  });
+
+  it('open 组长闸：非组长的组员 W 调 session.open → forbidden、零转发（组长判定是决定分支）', async () => {
+    const { l, w, x, groupId } = await setupLfGroup('openleader');
+    const stopAutoReject = autoRejectSessionReqs(w);
+    const e = errOf(await callRpc(w, RPC.session.open, { groupId, targetNodeId: w.nodeId, workspaceName: 'ws-openleader', target: { agentSlug: 'dev' } }));
+    stopAutoReject();
+    expect(e.code).toBe('forbidden');
+    expect(e.message).toBe('仅组长（leader）可新建远端会话');
+    await settle();
+    expect(sessionReqs(w)).toHaveLength(0);
+    expect(sessionReqs(x)).toHaveLength(0);
+    l.ws.close(); w.ws.close(); x.ws.close();
+  });
+
+  it('open 成员闸：组长发起但 targetNodeId 不在该组（已连接的组外节点 y）→ forbidden、零转发（双方 isMember 是决定分支）', async () => {
+    const { l, w, x, groupId } = await setupLfGroup('openmember');
+    const y = await connect('openmember-outsider'); // 已注册已连接、从未入组
+    const stopAutoReject = autoRejectSessionReqs(y);
+    const e = errOf(await callRpc(l, RPC.session.open, { groupId, targetNodeId: y.nodeId, workspaceName: 'ws-openmember', target: { agentSlug: 'dev' } }));
+    stopAutoReject();
+    expect(e.code).toBe('forbidden');
+    expect(e.message).toBe('组长与目标节点须同为组成员');
+    await settle();
+    expect(sessionReqs(y)).toHaveLength(0);
+    l.ws.close(); w.ws.close(); x.ws.close(); y.ws.close();
   });
 });
 

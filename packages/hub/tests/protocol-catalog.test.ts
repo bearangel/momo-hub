@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { METHOD_REQUIRED_MINOR, PROTOCOL_VERSION, SESSION_RPC, isCompatible, majorOf, RPC, EVT } from 'momo-hub-protocol';
 
 // 1.15.0 之前的既有门槛全表快照（基线 a036434，改前由 dist 产物打印取得，键按字典序）——
-// session.* 三方法登记之外，任何既有键的增删或值漂移都会在这里红。
+// session.* 七方法登记之外，任何既有键的增删或值漂移都会在这里红。
 const METHOD_REQUIRED_MINOR_BASELINE: Record<string, number> = {
   'group.bind': 10,
   'group.create': 2,
@@ -63,11 +63,17 @@ describe('目录常量', () => {
 });
 
 describe('既有门槛快照锁（1.15.0 前）', () => {
-  it('METHOD_REQUIRED_MINOR 去掉三个 session.* 键后与改前全表逐项相等', () => {
+  it('METHOD_REQUIRED_MINOR 去掉七个 session.* 键后与改前全表逐项相等', () => {
     const current: Record<string, number> = { ...METHOD_REQUIRED_MINOR };
     for (const m of Object.values(SESSION_RPC)) delete current[m];
     // 键集先行（新增/丢失非 session 键给出更直观的 diff），再逐项比值
     expect(Object.keys(current).sort()).toEqual(Object.keys(METHOD_REQUIRED_MINOR_BASELINE).sort());
     expect(current).toEqual(METHOD_REQUIRED_MINOR_BASELINE);
+  });
+  it('1.16.0 四个新方法都在 SESSION_RPC 里（快照剔除随 SESSION_RPC 自动覆盖，防回退）', () => {
+    const rpcValues = Object.values(SESSION_RPC);
+    for (const m of ['session.open', 'session.intervene', 'session.interventions', 'session.answer']) {
+      expect(rpcValues, `四新方法 ${m} 必须登记在 SESSION_RPC，否则快照剔除漏掉它、基线比对误绿`).toContain(m);
+    }
   });
 });

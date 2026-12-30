@@ -89,8 +89,8 @@ import {
 // ────────────────────────────────────────────────────────────────────────────
 
 describe('版本 1.13.0 与 1.1.0-1.12.0 兼容线', () => {
-  it('PROTOCOL_VERSION === 1.15.0', () => {
-    expect(PROTOCOL_VERSION).toBe('1.15.0');
+  it('PROTOCOL_VERSION === 1.16.0', () => {
+    expect(PROTOCOL_VERSION).toBe('1.16.0');
   });
 
   it('1.1.0 ↔ 1.12.0 major 相等即兼容；跨 major 不兼容', () => {
@@ -182,14 +182,19 @@ describe('minorOf / protocolSupports 矩阵', () => {
       [RPC.session.send]: 15,
       [RPC.session.stop]: 15,
       [RPC.session.events]: 15,
+      [RPC.session.open]: 16,
+      [RPC.session.intervene]: 16,
+      [RPC.session.interventions]: 16,
+      [RPC.session.answer]: 16,
     };
     const entries = Object.entries(METHOD_REQUIRED_MINOR);
     expect(entries.length).toBeGreaterThan(0);
     for (const [method, minor] of entries) {
       expect(minor, `方法 ${method}`).toBe(explicit[method] ?? 2);
     }
-    // 现存方法面全量登记（含私有上行 view.consent/view.tail、M3.2 两新方法，与 1.15.0 的 session.* 三方法——
-    // 三方法的行为锁在 protocol-session.test.ts，这里只是让「全量」名副其实：整分支终审修复波 H1）
+    // 现存方法面全量登记（含私有上行 view.consent/view.tail、M3.2 两新方法，与 1.15.0 的 session.*
+    // 三方法及 1.16.0 的 session.* 四新方法——session.* 的行为锁在 protocol-session.test.ts，
+    // 这里只是让「全量」名副其实：整分支终审修复波 H1）
     for (const method of [
       RPC.hello, RPC.ping,
       ...Object.values(RPC.group),
@@ -207,10 +212,11 @@ describe('minorOf / protocolSupports 矩阵', () => {
 
   it('METHOD_REQUIRED_MINOR 无 M4.2 门槛登记：全表无 minor 5..9 区间条目（1.6.0 全部为可选字段——view 订阅组锚定 / view.appended groupId? / TaskRecord.groupId，无新方法；1.5 peer 调任何已登记方法〔含带新可选字段〕不受影响）', () => {
     // 1.10.0 绑定三方法（minor 10）、1.11.0 干预/验收四方法（minor 11）、1.12.0
-    // task.steer（minor 12）、1.14.0 task.continue（minor 14）与 1.15.0 session.*
-    // 三方法（minor 15）为后来登记——M4.2-M5.3 各版未登记 5..9 区间方法门槛
+    // task.steer（minor 12）、1.14.0 task.continue（minor 14）、1.15.0 session.*
+    // 三方法（minor 15）与 1.16.0 session.* 四新方法（minor 16）为后来登记——
+    // M4.2-M5.3 各版未登记 5..9 区间方法门槛
     for (const [method, minor] of Object.entries(METHOD_REQUIRED_MINOR)) {
-      expect(minor < 5 || minor === 10 || minor === 11 || minor === 12 || minor === 14 || minor === 15, `方法 ${method}`).toBe(true);
+      expect(minor < 5 || minor === 10 || minor === 11 || minor === 12 || minor === 14 || minor === 15 || minor === 16, `方法 ${method}`).toBe(true);
     }
     // 全表最大门槛 4 对 1.5.0 peer 恒通过——新能力纯可选字段，无需能力协商
     expect(protocolSupports('1.5.0', 4)).toBe(true);
@@ -218,10 +224,11 @@ describe('minorOf / protocolSupports 矩阵', () => {
 
   it('METHOD_REQUIRED_MINOR 无 M4.3 门槛登记：全表无 minor 5..9 区间条目（1.7.0 全部为可选字段——DelegationTask.dependsOn 依赖元数据透传，无新方法；1.6 peer 调任何已登记方法〔含带新可选字段〕不受影响）', () => {
     // 1.10.0 绑定三方法（minor 10）、1.11.0 干预/验收四方法（minor 11）、1.12.0
-    // task.steer（minor 12）、1.14.0 task.continue（minor 14）与 1.15.0 session.*
-    // 三方法（minor 15）为后来登记——M4.2-M5.3 各版未登记 5..9 区间方法门槛
+    // task.steer（minor 12）、1.14.0 task.continue（minor 14）、1.15.0 session.*
+    // 三方法（minor 15）与 1.16.0 session.* 四新方法（minor 16）为后来登记——
+    // M4.2-M5.3 各版未登记 5..9 区间方法门槛
     for (const [method, minor] of Object.entries(METHOD_REQUIRED_MINOR)) {
-      expect(minor < 5 || minor === 10 || minor === 11 || minor === 12 || minor === 14 || minor === 15, `方法 ${method}`).toBe(true);
+      expect(minor < 5 || minor === 10 || minor === 11 || minor === 12 || minor === 14 || minor === 15 || minor === 16, `方法 ${method}`).toBe(true);
     }
     // 全表最大门槛 4 对 1.6.0 peer 恒通过——新能力纯可选字段，无需能力协商
     expect(protocolSupports('1.6.0', 4)).toBe(true);
@@ -229,10 +236,11 @@ describe('minorOf / protocolSupports 矩阵', () => {
 
   it('METHOD_REQUIRED_MINOR 无 M5.0 门槛登记：全表无 minor 5..9 区间条目（1.8.0 全部为可选字段——ownerNodeId 归属投影 / hello nodeName 改名载荷，无新方法；1.7 peer 调任何已登记方法不受影响）', () => {
     // 1.10.0 绑定三方法（minor 10）、1.11.0 干预/验收四方法（minor 11）、1.12.0
-    // task.steer（minor 12）、1.14.0 task.continue（minor 14）与 1.15.0 session.*
-    // 三方法（minor 15）为后来登记——M4.2-M5.3 各版未登记 5..9 区间方法门槛
+    // task.steer（minor 12）、1.14.0 task.continue（minor 14）、1.15.0 session.*
+    // 三方法（minor 15）与 1.16.0 session.* 四新方法（minor 16）为后来登记——
+    // M4.2-M5.3 各版未登记 5..9 区间方法门槛
     for (const [method, minor] of Object.entries(METHOD_REQUIRED_MINOR)) {
-      expect(minor < 5 || minor === 10 || minor === 11 || minor === 12 || minor === 14 || minor === 15, `方法 ${method}`).toBe(true);
+      expect(minor < 5 || minor === 10 || minor === 11 || minor === 12 || minor === 14 || minor === 15 || minor === 16, `方法 ${method}`).toBe(true);
     }
     // 全表最大门槛 4 对 1.7.0 peer 恒通过——新能力纯可选字段，无需能力协商
     expect(protocolSupports('1.7.0', 4)).toBe(true);
@@ -240,10 +248,11 @@ describe('minorOf / protocolSupports 矩阵', () => {
 
   it('METHOD_REQUIRED_MINOR 无 M5.3 门槛登记：全表无 minor 5..9 区间条目（1.9.0 team 段为载荷能力——门槛在 hub handleDelegate 按目标节点 protoVer 权威门禁，非方法级；1.8 peer 调任何已登记方法不受影响）', () => {
     // 1.10.0 绑定三方法（minor 10）、1.11.0 干预/验收四方法（minor 11）、1.12.0
-    // task.steer（minor 12）、1.14.0 task.continue（minor 14）与 1.15.0 session.*
-    // 三方法（minor 15）为后来登记——M4.2-M5.3 各版未登记 5..9 区间方法门槛
+    // task.steer（minor 12）、1.14.0 task.continue（minor 14）、1.15.0 session.*
+    // 三方法（minor 15）与 1.16.0 session.* 四新方法（minor 16）为后来登记——
+    // M4.2-M5.3 各版未登记 5..9 区间方法门槛
     for (const [method, minor] of Object.entries(METHOD_REQUIRED_MINOR)) {
-      expect(minor < 5 || minor === 10 || minor === 11 || minor === 12 || minor === 14 || minor === 15, `方法 ${method}`).toBe(true);
+      expect(minor < 5 || minor === 10 || minor === 11 || minor === 12 || minor === 14 || minor === 15 || minor === 16, `方法 ${method}`).toBe(true);
     }
     // 全表最大门槛 4 对 1.8.0 peer 恒通过——team 段无方法级协商
     expect(protocolSupports('1.8.0', 4)).toBe(true);
@@ -1035,9 +1044,9 @@ describe('validateSnapshotManifest resources[].version?（1.5.0 M3.4 B13）', ()
     expect(out?.resources[0]).not.toHaveProperty('extra');
   });
 
-  it('METHOD_REQUIRED_MINOR 无 M3.4 门槛登记：全表无 5..9 区间条目（本组全部为可选字段/事件，无需能力协商；1.10.0 绑定三方法 = 10、1.11.0 干预/验收四方法 = 11、1.14.0 task.continue = 14 与 1.15.0 session.* 三方法 = 15 为后来登记）', () => {
+  it('METHOD_REQUIRED_MINOR 无 M3.4 门槛登记：全表无 5..9 区间条目（本组全部为可选字段/事件，无需能力协商；1.10.0 绑定三方法 = 10、1.11.0 干预/验收四方法 = 11、1.14.0 task.continue = 14、1.15.0 session.* 三方法 = 15 与 1.16.0 session.* 四新方法 = 16 为后来登记）', () => {
     for (const [method, minor] of Object.entries(METHOD_REQUIRED_MINOR)) {
-      expect(minor < 5 || minor === 10 || minor === 11 || minor === 12 || minor === 14 || minor === 15, `方法 ${method}`).toBe(true);
+      expect(minor < 5 || minor === 10 || minor === 11 || minor === 12 || minor === 14 || minor === 15 || minor === 16, `方法 ${method}`).toBe(true);
     }
   });
 });
@@ -1237,8 +1246,8 @@ describe('镜像私有 wire', () => {
 // ────────────────────────────────────────────────────────────────────────────
 
 describe('版本 1.13.0 与 1.1.0-1.12.0 兼容线', () => {
-  it('PROTOCOL_VERSION === 1.15.0', () => {
-    expect(PROTOCOL_VERSION).toBe('1.15.0');
+  it('PROTOCOL_VERSION === 1.16.0', () => {
+    expect(PROTOCOL_VERSION).toBe('1.16.0');
   });
 
   it('1.12.0 ↔ 1.13.1 major 相等即兼容；跨 major 不兼容', () => {

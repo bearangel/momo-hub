@@ -36,6 +36,15 @@ export const EVT = {
   taskContinued: 'task.continued',
   viewAppended: 'view.appended',
   workspaceMirrored: 'workspace.mirrored',
+  // 1.16.0（远端会话步 2 请求转发）新增两事件（spec momo-studio
+  // docs/specs/2026-12-30-remote-session-step2-step3-design.md §3/§4.2）：直接新建与
+  // 委派两类远端会话共用的会话级人工请求通道——session.intervention 定向→会话所有者
+  // （载荷 { sessionId, intervention }，镜像自子节点 session.intervene 上报）、
+  // session.interventionAnswered 定向→执行节点（载荷 { sessionId, interventionId,
+  // answer, answeredBy }，所有者代答后 first-wins 落账的回执）；载荷接口随 hub
+  // 实现任务落本文件，此处只登记事件名（studio 镜像按名对齐）。
+  sessionIntervention: 'session.intervention',
+  sessionInterventionAnswered: 'session.interventionAnswered',
 } as const;
 export type EventMethodName = (typeof EVT)[keyof typeof EVT];
 

@@ -72,6 +72,11 @@ export interface GroupMember {
   bound?: boolean;
   boundWorkspaceName?: string;
   acceptsMirror?: boolean;
+  /** 「允许本组查看」开关（1.16.0 远端会话步 3 直接新建）：仅在线成员投影——hub 按内存态
+   *  consent（RemoteViewRouter.consentOf，hello 后 consent 上报写入、断连即删）填
+   *  allowsView，未上报过省略键（旧形状零变化）；studio 发起器候选预过滤
+   *  （allowsView === false 不列）与 session.open 的 hub 侧前置拒绝共用同一事实源。 */
+  allowsView?: boolean;
 }
 
 export interface GroupInviteReq { groupId: string; enrollmentToken?: string }

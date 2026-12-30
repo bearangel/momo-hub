@@ -80,6 +80,15 @@ METHOD_REQUIRED_MINOR[RPC.task.continue] = 14;
 METHOD_REQUIRED_MINOR[RPC.session.send] = 15;
 METHOD_REQUIRED_MINOR[RPC.session.stop] = 15;
 METHOD_REQUIRED_MINOR[RPC.session.events] = 15;
+// 1.16.0（远端会话步 2 请求转发 + 步 3 直接新建）：session.open / intervene / interventions /
+// answer 四方法 minor-16——1.15 节点调它们由分发守卫回
+// unsupported_method{requiredMinor:16} 可读降级；既有 session 三方法门槛不变（15）。
+// intervene / interventions / answer 在 hub 本地处理不转发，open 经 hub 转发按
+// SESSION_CONTROL_FORWARD_TIMEOUT_MS 结算（载荷形状见 src/session.ts 的 1.16.0 段）。
+METHOD_REQUIRED_MINOR[RPC.session.open] = 16;
+METHOD_REQUIRED_MINOR[RPC.session.intervene] = 16;
+METHOD_REQUIRED_MINOR[RPC.session.interventions] = 16;
+METHOD_REQUIRED_MINOR[RPC.session.answer] = 16;
 
 export type RpcMethodName =
   | 'hello'

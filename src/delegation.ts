@@ -165,6 +165,12 @@ export type InterventionKind = 'tool_gate' | 'question' | 'manual_action';
  *  cancelled=任务取消级联；superseded=被同 run 后续请求取代/打回作废。 */
 export type InterventionStatus = 'pending' | 'answered' | 'expired' | 'cancelled' | 'superseded';
 
+/** 干预答复粒度（1.16.0 远端会话步 2 请求转发，四粒度代答）：once=只这一次、session=本会话、
+ *  workspace=本工作空间、forever=永久。可选字段——旧端缺省不带键，子节点按现行缺省
+ *  'session' 落库（既有口径不变）；studio 转发映射、hub 解析、子节点解析三道白名单只认
+ *  这四个字面量，其余值丢弃不报错。 */
+export type InterventionAnswerScope = 'once' | 'session' | 'workspace' | 'forever';
+
 /** 结构化答复（task.answer.answer / task.interventionAnswered.answer）：
  *  decision=tool_gate 批准/拒绝；text=自由文本附言；selected=options[].id 多选；
  *  completed=manual_action 完成确认。全可选——按 kind 取用，hub 不校验组合
@@ -174,6 +180,8 @@ export interface InterventionAnswer {
   text?: string;
   selected?: string[];
   completed?: boolean;
+  /** 答复粒度（1.16.0 远端会话步 2）：缺省不带键 = 旧端行为（子节点按缺省 'session' 处理）。 */
+  scope?: InterventionAnswerScope;
 }
 
 /** 干预请求（worker → hub task.intervene 载荷 / task.intervention 事件透传）：

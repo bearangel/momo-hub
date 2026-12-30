@@ -1,8 +1,16 @@
 // 远端会话契约（spec momo-studio docs/specs/2026-12-27-remote-session-hub-1.15-design.md §4）——
 // 发起方→hub→目标节点定向转发：send/stop 两条控制线 + events 分页拉取；hub 与 studio 双端消费。
+// 1.16.0（远端会话步 2 请求转发 + 步 3 直接新建，spec momo-studio
+// docs/specs/2026-12-30-remote-session-step2-step3-design.md §3）增 open / intervene / interventions /
+// answer 四方法与 SESSION_OPEN_* 三上限，见 SessionEventsRes 之后的 1.16.0 段。
 // 字段与 studio 镜像 hub/session-wire.ts 逐字一致（步 1 设计的「发布后切 import」零改动可达成），
 // hub 的路由与实现在设计稿 §5；seq 语义按 §4.2——目标节点 message_events.rowid 的投影。
-export const SESSION_RPC = { send: 'session.send', stop: 'session.stop', events: 'session.events' } as const;
+import type { InterventionAnswer, InterventionRecord, InterventionRequest } from './delegation';
+
+export const SESSION_RPC = {
+  send: 'session.send', stop: 'session.stop', events: 'session.events',
+  open: 'session.open', intervene: 'session.intervene', interventions: 'session.interventions', answer: 'session.answer',
+} as const;
 export const SESSION_RPC_REQUIRED_MINOR = 15;
 /** 会话发言正文字节上限（UTF-8）——与 studio 镜像同值。 */
 export const SESSION_SEND_BODY_MAX = 32 * 1024;
@@ -21,6 +29,14 @@ export const SESSION_HEAD_BODY_MAX = 512 * 1024;
 export const SESSION_EVENT_WIRE_MAX = 2 * 1024 * 1024;
 /** session.events 应答里成员清单的条数上限（超出截断）。 */
 export const SESSION_AGENTS_MAX = 64;
+// 1.16.0（步 3 直接新建）线上上限三常量：标题 / 工作空间名 / 团队目标成员数——
+// hub 形状校验与 studio 侧预校验同值（设计稿 §3）。
+/** session.open 请求标题的字符上限（超出即 bad_request；可选字段，缺省由子节点命名）。 */
+export const SESSION_OPEN_TITLE_MAX = 200;
+/** session.open 请求 workspaceName 的字符上限。 */
+export const SESSION_OPEN_WORKSPACE_MAX = 255;
+/** session.open 团队目标 members 的条数上限（1..此值、恰一个队长的形状校验在 hub 实现侧）。 */
+export const SESSION_OPEN_MEMBERS_MAX = 8;
 
 export interface SessionRemoteAgent { slug: string; name: string; isLeader: boolean; modelName: string | null }
 
@@ -55,6 +71,28 @@ export interface SessionEventsRes {
    */
   peerNow?: number;
 }
+
+// ── 1.16.0（远端会话步 2 请求转发 + 步 3 直接新建，设计稿 §3）──
+// open 经 hub 转发到子节点建会（CONTROL 超时 15 秒）；intervene / interventions / answer 在
+// hub 本地落 session_interventions 表、不转发。intervention 载荷沿用任务键的 InterventionRequest
+// 形状（runNo 会话键恒填 1，hub 的会话路径不读它——不为会话另造一个请求类型）。
+/** session.open 的建会目标：单智能体（agentSlug）或临时团队（team——members 1..SESSION_OPEN_MEMBERS_MAX、恰一个队长）。 */
+export type SessionOpenTarget = { agentSlug: string } | { team: { members: Array<{ name: string; isLeader: boolean }> } };
+/** 组长 → hub（转发到目标节点）新建远端会话。 */
+export interface SessionOpenReq { groupId: string; targetNodeId: string; workspaceName: string; target: SessionOpenTarget; title?: string }
+/** 子节点建会成功应答（agents 为该会话实际拉起的智能体投影）。 */
+export interface SessionOpenRes { session: { sessionId: string; title: string; agents: SessionRemoteAgent[] } }
+/** 组员（会话执行节点）→ hub：会话级人工请求上报（hub 落账并给所有者发 session.intervention 事件，不挂起）。 */
+export interface SessionInterveneReq { groupId: string; ownerNodeId: string; sessionId: string; intervention: InterventionRequest }
+/** 幂等三态应答：accepted=false 且 disposition='answered' 表示同 id 已有答案（随 answer 带回）。 */
+export interface SessionInterveneRes { accepted: boolean; delivered: boolean; disposition?: 'answered'; answer?: InterventionAnswer }
+/** 组长 → hub（本地对账，不转发）：该会话仍 pending 的请求清单（重连补账用）。 */
+export interface SessionInterventionsReq { groupId: string; sessionId: string }
+export interface SessionInterventionsRes { interventions: InterventionRecord[] }
+/** 组长 → hub（本地落账 first-wins）→ 事件 session.interventionAnswered 给执行节点。 */
+export interface SessionAnswerReq { groupId: string; targetNodeId: string; sessionId: string; interventionId: string; answer: InterventionAnswer }
+/** first-wins 应答：stale = 该请求已被答过（0 行更新）；delivered=false 表示执行节点离线，行已落账待其对账。 */
+export interface SessionAnswerRes { disposition: 'answered' | 'stale'; delivered: boolean }
 
 // ── 转发超时（设计稿 §5.4，非 §4.2 的线上契约——排在 §4.2 的常量与类型之后）──
 /** hub 转发 session.events 的缺省超时（目标挂起不答的兜底结算；studio 引擎的请求超时按它推导）。 */

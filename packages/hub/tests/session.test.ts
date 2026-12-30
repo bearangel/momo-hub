@@ -535,7 +535,7 @@ describe('授权（委派发起方 + 会话精确匹配 + 每次复核同组）'
 // ────────────────────────────────────────────────────────────────────────────
 
 describe('守卫与载荷形状校验', () => {
-  it('调用方协议 1.14.0 → 分发守卫 unsupported_method{requiredMinor:15}', async () => {
+  it('调用方协议 1.14.0 → 三老方法被分发守卫降级 unsupported_method{requiredMinor:15}；四新方法（A2 前未登记 handler）unknown_method', async () => {
     // 1.14 节点建组、委派照常（基线方法）——只在调 session.* 时被分发守卫挡下
     const old = await connect('old-caller', '1.14.0');
     const w = await connect('old-target');
@@ -552,14 +552,23 @@ describe('守卫与载荷形状校验', () => {
     await old.next((e) => e.kind === 'evt' && e.method === EVT.taskProgress
       && (e.payload as { taskId: string }).taskId === taskId);
 
+    // 门槛按方法现读：三老方法（已登记 handler）被分发守卫降级 unsupported_method{15}；
+    // 1.16.0 四新方法的门槛常量已入表（16），但 hub 分发表尚未登记 handler（任务 A2 落地）——
+    // 分发先查表后过门槛（server.ts），此刻落到 unknown_method。A2 之后这里应收紧为
+    // unsupported_method{requiredMinor:16}（与三老方法同一分支）。
     for (const method of SESSION_METHODS) {
       const r = await callRpc(old, method, method === RPC.session.send
         ? { targetNodeId: w.nodeId, sessionId: 'sess-old', body: 'hi', clientMessageId: 'c1' }
         : { targetNodeId: w.nodeId, sessionId: 'sess-old', limit: 50 });
       const e = errOf(r);
-      expect(e.code, method).toBe('unsupported_method');
-      expect(e.method, method).toBe(method);
-      expect(e.requiredMinor, method).toBe(15);
+      const legacy = method === RPC.session.send || method === RPC.session.stop || method === RPC.session.events;
+      if (legacy) {
+        expect(e.code, method).toBe('unsupported_method');
+        expect(e.method, method).toBe(method);
+        expect(e.requiredMinor, method).toBe(15);
+      } else {
+        expect(e.code, method).toBe('unknown_method');
+      }
     }
     // 对照：同一 1.14 节点调基线方法照常——守卫只对新方法生效
     expectOk(await callRpc(old, RPC.task.list, { groupId }));
@@ -1195,10 +1204,12 @@ describe('挂起项结算（直接驱动 SessionRouter，真库 + 桩 socket）'
 // ────────────────────────────────────────────────────────────────────────────
 
 describe('isSessionRpcMethod（上行 res 分流判定）', () => {
-  it('恰认 session.* 三方法；前缀相近或别域方法不认', async () => {
+  it('恰认 session.* 七方法；前缀相近或别域方法不认', async () => {
     const { isSessionRpcMethod } = await import('../src/session');
     for (const m of SESSION_METHODS) expect(isSessionRpcMethod(m), m).toBe(true);
-    for (const m of ['session', 'session.', 'session.open', 'session.sendx', 'xsession.send', RPC.view.subscribe, RPC.task.answer, TASK_WIRE.report, '']) {
+    // 'session.open' 等四方法自 1.16.0 起是真实 session 方法（正向由 SESSION_METHODS 覆盖），
+    // 负向保留前缀相近与别域方法
+    for (const m of ['session', 'session.', 'session.sendx', 'session.interveneX', 'xsession.send', RPC.view.subscribe, RPC.task.answer, TASK_WIRE.report, '']) {
       expect(isSessionRpcMethod(m), m).toBe(false);
     }
   });

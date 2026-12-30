@@ -1,4 +1,18 @@
 // 协议版本纪律：semver；不兼容变更 bump major（重打 tag、studio 跟进 pin）。
+// 1.16.0（远端会话步 2 请求转发 + 步 3 直接新建，spec momo-studio
+// docs/specs/2026-12-30-remote-session-step2-step3-design.md §3）：
+// SESSION_RPC 增 session.open / session.intervene / session.interventions / session.answer
+// （open 经 hub 转发到子节点建会，其余三个在 hub 本地落 session_interventions 表）+
+// METHOD_REQUIRED_MINOR 四方法登记 16（send/stop/events 仍 15；SESSION_RPC_REQUIRED_MINOR
+// 仍为 15——它是步 1 三方法的门槛）+ SessionOpenTarget / SessionOpenReq/Res、
+// SessionInterveneReq/Res、SessionInterventionsReq/Res、SessionAnswerReq/Res + 线上上限
+// 三常量（SESSION_OPEN_TITLE 200 / SESSION_OPEN_WORKSPACE 255 / SESSION_OPEN_MEMBERS 8）+
+// EVT 增 session.intervention / session.interventionAnswered 两事件（载荷接口随 hub
+// 实现任务落 events.ts）+ InterventionAnswer 增可选 scope?（四粒度代答
+// once/session/workspace/forever，旧端缺省不带键按 'session' 处理）+ GroupMember 增
+// 可选 allowsView?（「允许本组查看」开关投影，仅在线成员、未上报省略键）。除四个新
+// 方法门槛外全部为可选字段/新增成员（旧节点对未知方法回 unsupported_method 可读降级），
+// major 不动。
 // 1.15.0（远端会话 session.* 三方法，spec momo-studio docs/specs/2026-12-27-remote-session-hub-1.15-design.md §4）：
 // SESSION_RPC 增 session.send/session.stop/session.events（发起方→hub→目标节点定向转发：控制两线 +
 // events 分页拉取）+ SessionFromNode {fromNodeId?}（hub 转发权威置位，覆盖客户端携带值）+
@@ -103,7 +117,7 @@
 //  全部向后兼容新增（MC7：未知 method/字段容忍已验，major 不动）。
 // 1.13.1（终审 C3b）：ViewMessagesReq 增可选 afterSeq?（wire:2 帧形态断线补拉
 // 方向——fromSeq 向后翻页无法表达「取 seq 之后」；hub 对 view 载荷透传零改动）。
-export const PROTOCOL_VERSION = '1.15.0';
+export const PROTOCOL_VERSION = '1.16.0';
 
 export function majorOf(v: string): number | null {
   const m = /^(\d+)\./.exec(v);

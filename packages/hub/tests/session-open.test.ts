@@ -511,7 +511,7 @@ describe('viewConsentOf 注入（直接驱动 SessionRouter，真库 + 桩 socke
     expect(fwd.method).toBe(RPC.session.open);
     expect(reqPayload(fwd).fromNodeId).toBe(l.nodeId);
     // 桩目标按转发 id 回成功应答（session.test.ts 直接驱动同款：res 走 acceptSessionRes 对账）；
-    // await 返回后归属行已在库——「先写 session_owners 再结算挂起项」的直接锁。
+    // await 返回后归属行已在库——落行早于 handler 返回（结算返回后、应答写出前）的直接锁。
     allowed.acceptSessionRes(w.nodeId, { v: 1, kind: 'res', id: fwd.id, method: RPC.session.open, ok: true, payload: openRes('sess-consent') });
     expect(await pending).toMatchObject({ ok: true, payload: openRes('sess-consent') });
     expect(ownerRows('sess-consent')).toHaveLength(1);

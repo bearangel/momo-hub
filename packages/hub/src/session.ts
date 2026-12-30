@@ -478,7 +478,8 @@ export class SessionRouter {
     }
     const gate = this.targetGateError(RPC.session.open, callerNodeId, targetNodeId, '');
     if (gate) return { ok: false, error: gate };
-    // 转发（sessionId 尚不存在，挂起项的日志键留空串）→ 成功应答先登记归属行再结算。
+    // 转发（sessionId 尚不存在，挂起项的日志键留空串）→ 成功应答：结算挂起项后在应答写出前
+    // 落行（微任务，见类头注释第 4 条——INSERT 早于应答与任何节点的下一条消息）。
     const outcome = await this.forward(callerNodeId, targetNodeId, RPC.session.open, '', parsed.payload);
     if (outcome.ok) this.recordOpenOwner(outcome.payload, group.id, parsed.workspaceName, callerNodeId, targetNodeId);
     return outcome;

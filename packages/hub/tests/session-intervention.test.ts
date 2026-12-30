@@ -87,6 +87,18 @@ function report(client: Client, taskId: string, payload: Record<string, unknown>
 
 const settle = (ms = 200): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
+/** 观察第 n 条匹配事件（next / inbox.find 恒取第一条——「重投又发了一条」的观察必须按序数取，
+ *  否则读到的是首投那条、用例空转；inbox 只增不减，按序数取稳定。轮询等齐条数，2 秒超时）。 */
+async function eventAt(client: Client, method: string, nth: number): Promise<Envelope> {
+  const deadline = Date.now() + 2000;
+  for (;;) {
+    const hits = client.inbox.filter((e) => e.kind === 'evt' && e.method === method);
+    if (hits.length >= nth) return hits[nth - 1]!;
+    if (Date.now() > deadline) throw new Error(`等第 ${nth} 条 ${method} 事件超时（实到 ${hits.length} 条）`);
+    await settle(20);
+  }
+}
+
 // ── 夹具 ──
 
 /** lf 组夹具（session.test.ts setupLfGroup 同款）：L（组长）建组，W 与旁观者 X 凭同一邀请码入组。 */
@@ -241,7 +253,7 @@ describe('session.intervene 上报与事件', () => {
     await l.next((e) => e.kind === 'evt' && e.method === EVT.sessionIntervention);
     const again = resPayload(await callRpc(w, RPC.session.intervene, { groupId, ownerNodeId: l.nodeId, sessionId, intervention }));
     expect(again).toEqual({ accepted: true, delivered: true });
-    const evt2 = await l.next((e) => e.kind === 'evt' && e.method === EVT.sessionIntervention);
+    const evt2 = await eventAt(l, EVT.sessionIntervention, 2); // 第二条事件（find 会把首投那条再读一遍）
     expect((evt2.payload as { intervention: { interventionId: string } }).intervention.interventionId).toBe(intervention.interventionId);
     const count = (db.prepare('SELECT COUNT(*) AS n FROM session_interventions WHERE id = ?').get(intervention.interventionId) as { n: number }).n;
     expect(count).toBe(1);
@@ -275,7 +287,7 @@ describe('session.intervene 上报与事件', () => {
       intervention: { ...intervention, title: '换了个说法', prompt: '重投时的措辞' },
     }));
     expect(again).toEqual({ accepted: true, delivered: true });
-    const evt = await l.next((e) => e.kind === 'evt' && e.method === EVT.sessionIntervention);
+    const evt = await eventAt(l, EVT.sessionIntervention, 2); // 第二条事件——next/inbox.find 恒返回首投那条，按序数取才观察得到重投
     expect(evt.payload).toEqual({ sessionId, intervention }); // 首投内容，不是重投载荷
     const list = resPayload(await callRpc(l, RPC.session.interventions, { groupId, sessionId })) as { interventions: Array<Record<string, unknown>> };
     expect(list.interventions).toHaveLength(1);

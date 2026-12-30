@@ -281,6 +281,14 @@ export class RemoteViewRouter {
     return { ok: true, payload: { ok: true } };
   }
 
+  /** 查看开关读端口（1.16.0，spec momo-studio docs/specs/2026-12-30-remote-session-step2-step3-design.md
+   *  §3）：session.open 的前置拒绝与 group.list 的 allowsView 投影共用——该开关是内存态
+   *  （consents Map，hello 后 handleConsent 写入、断连即删），不落表不加列。返回 undefined =
+   *  该节点未上报过（调用方省略键 / 照常放行），false = 已显式关闭。 */
+  consentOf(nodeId: string): boolean | undefined {
+    return this.consents.get(nodeId);
+  }
+
   /** view.tail 上行：载荷校验（legacy / 帧形态）→ 匹配订阅（targetNodeId=上报者 + sessionId）→
    *  组装 view.appended 定向逐 leader（帧形态按订阅者 wire 分流：wire2 推帧、legacy 推转码行）；
    *  无订阅丢弃 + 日志（对目标恒回 ok）。 */

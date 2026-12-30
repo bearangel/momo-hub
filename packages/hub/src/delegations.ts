@@ -264,7 +264,7 @@ function parseReportPayload(raw: unknown): TaskReportPayload | null {
 // 干预载荷校验（1.11.0 task.intervene——沿 S1 字段类型/长度纪律，白名单重建）
 // ────────────────────────────────────────────────────────────────────────────
 
-const INTERVENTION_ID_MAX = 128;    // interventionId（worker 本地 human_requests.id，UUID 量级）
+export const INTERVENTION_ID_MAX = 128;    // interventionId（worker 本地 human_requests.id，UUID 量级；1.16.0 起导出供 session.answer 同界复用）
 const OPTION_STR_MAX = 128;         // options[].id/label（STR_LIST_ITEM_MAX 同量级）
 const OPTION_DESC_MAX = 512;        // options[].description（EXCERPT_MAX 同量级）
 const INTERVENTION_PAYLOAD_MAX_CHARS = 64 * 1024; // payload+options 合并序列化总量上限（防滥用，对齐 prompt ≤16KB 量级纪律）
@@ -273,11 +273,16 @@ const OPTIONS_COUNT_MAX = 32;       // options 数组长度上限（2026-11-16 �
 /** kind 合法三枚举（与协议包 InterventionKind 同源）。 */
 const INTERVENTION_KINDS: readonly InterventionKind[] = ['tool_gate', 'question', 'manual_action'];
 
-/** 干预请求校验（spec 2026-11-13 §8.2 载荷表）：interventionId 1..128、runNo 正整数、
+/** 答复粒度合法四枚举（1.16.0，与协议包 InterventionAnswerScope 同源——白名单之外静默丢弃）。 */
+const ANSWER_SCOPES: readonly InterventionAnswer['scope'][] = ['once', 'session', 'workspace', 'forever'];
+
+/** 干预请求校验（spec 2026-11-13 §8.2 载荷表；1.16.0 起导出供 session.intervene 的
+ *  会话级干预共用同一校验与形状——session 路径不读 runNo，载荷上仍必填正整数，
+ *  会话键恒填 1）：interventionId 1..128、runNo 正整数、
  *  kind 三枚举、title 1..128、prompt 字符串 ≤16KB（字节）、payload 纯对象可选（序列化
  *  ≤64KB）、options 数组可选（每项 id/label 1..128、description? ≤512）、deadlineAt 正整数
  *  可选；未知字段剥除（白名单重建），任何已知约束不满足返回 null（整包拒）。 */
-function parseIntervention(raw: unknown): InterventionRequest | null {
+export function parseIntervention(raw: unknown): InterventionRequest | null {
   if (!isRecord(raw)) return null;
   const interventionId = optBoundedStr(raw.interventionId, INTERVENTION_ID_MAX);
   if (interventionId === null) return null;
@@ -332,13 +337,15 @@ function parseIntervention(raw: unknown): InterventionRequest | null {
   return out;
 }
 
-/** 干预答复校验（1.11.0 task.answer 干预分支，spec §8.2）：answer 段白名单重建
- *  （decision 二枚举 / text 1..512 / selected 各项 1..128 / completed 布尔），未知
- *  字段剥除；顶层 decision 兼容映射（旧客户端只懂顶层字段）——answer.decision
- *  缺失且顶层在场时映射进段内。映射后至少一项在场，全空返 null（空答复对任何
- *  kind 都无意义 → bad_request）。组合不校验（协议口径：消费端 agent 按 kind 解释，
- *  宽松容忍）。 */
-function parseInterventionAnswer(payload: Record<string, unknown>): InterventionAnswer | null {
+/** 干预答复校验（1.11.0 task.answer 干预分支，spec §8.2；1.16.0 起 session.answer 的
+ *  会话级答复共用本单点，spec momo-studio docs/specs/2026-12-30-remote-session-step2-step3-design.md
+ *  §3）：answer 段白名单重建（decision 二枚举 / text 1..512 / selected 各项 1..128 /
+ *  completed 布尔 / scope 四粒度），未知字段剥除；顶层 decision 兼容映射（旧客户端只懂
+ *  顶层字段）——answer.decision 缺失且顶层在场时映射进段内。映射后至少一项在场，全空
+ *  返 null（空答复对任何 kind 都无意义 → bad_request；scope 单独在场不算「一项」——
+ *  它是答复的粒度标注不是内容）。组合不校验（协议口径：消费端 agent 按 kind 解释，
+ *  宽松容忍）。导出供 session.ts 的 session.answer 共用（授权与落账同口径）。 */
+export function parseInterventionAnswer(payload: Record<string, unknown>): InterventionAnswer | null {
   let answer: InterventionAnswer = {};
   if (payload.answer !== undefined) {
     if (!isRecord(payload.answer)) return null;
@@ -360,6 +367,12 @@ function parseInterventionAnswer(payload: Record<string, unknown>): Intervention
     if (a.completed !== undefined) {
       if (typeof a.completed !== 'boolean') return null;
       answer.completed = a.completed;
+    }
+    // scope（1.16.0 四粒度代答，协议 InterventionAnswerScope 同源白名单）：四个字面量
+    // 之一才写入，其余静默丢弃不报错（先例 permissionTier/kind 剥除——粒度标注的消费
+    // 语义在子节点侧，hub 不因坏粒度拒整条答复）。
+    if (a.scope !== undefined && (ANSWER_SCOPES as readonly string[]).includes(a.scope as string)) {
+      answer.scope = a.scope as InterventionAnswer['scope'];
     }
   }
   if (answer.decision === undefined && payload.decision !== undefined) {

@@ -118,6 +118,27 @@ const MIGRATIONS: readonly string[] = [
    );
    CREATE INDEX IF NOT EXISTS idx_delegation_interventions_delegation
      ON delegation_interventions(delegation_id, status)`,
+  // v11（1.16.0 远端会话步 2「请求转发」+ 步 3「直接新建」，spec momo-studio
+  // docs/specs/2026-12-30-remote-session-step2-step3-design.md §4.1 SQL（设计稿为
+  // 新库一次性执行的草图；IF NOT EXISTS 按本仓迁移惯例补齐——每次重放容忍，与
+  // v9/v10 的 CREATE 同形，resources-ownership 的 v7 仿真重放依赖它）：
+  // session_owners = 直接新建远端会话的归属锚（session.open 成功后登记「会话所有者 =
+  // 发起方」——与步 1 的委派账本同语义，hub 重启不丢、session.* 两源授权的第二源）；
+  // session_interventions = 远端会话的待达人工请求清单（直接新建没有任务行，主节点重连
+  // 只能按归属行对账——清单必须活得过 hub 重启，不走内存态）。两表与
+  // delegation_interventions 一致：无外键、不级联——组解散不动这两张表（授权每次复核
+  // 组成员关系，退组后自然 forbidden）。
+  `CREATE TABLE IF NOT EXISTS session_owners (
+   session_id TEXT PRIMARY KEY, group_id TEXT NOT NULL, workspace_name TEXT NOT NULL,
+   owner_node_id TEXT NOT NULL, target_node_id TEXT NOT NULL, created_at INTEGER NOT NULL
+ );
+ CREATE INDEX IF NOT EXISTS idx_session_owners_owner ON session_owners(owner_node_id);
+ CREATE TABLE IF NOT EXISTS session_interventions (
+   id TEXT PRIMARY KEY, session_id TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL,
+   payload_json TEXT NOT NULL, answer_json TEXT, answered_by TEXT, answered_at INTEGER,
+   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+ );
+ CREATE INDEX IF NOT EXISTS idx_session_interventions_session ON session_interventions(session_id, status)`,
 ];
 
 export function openHubDatabase(dataDir: string): Database.Database {

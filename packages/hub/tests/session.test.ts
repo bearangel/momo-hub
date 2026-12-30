@@ -528,6 +528,30 @@ describe('授权（委派发起方 + 会话精确匹配 + 每次复核同组）'
     b.l.ws.close(); b.w.ws.close(); b.x.ws.close();
     c.l.ws.close(); c.w.ws.close(); c.x.ws.close();
   });
+
+  it('两源互不串（1.16.0 归属表）：归属行登记的会话与委派账本里的会话各走各的授权——账本发起方进不了归属会话、归属所有者进不了委派会话', async () => {
+    const { l, w, x, groupId } = await setupLfGroup('twosrc');
+    const { sessionId } = await delegateAndRun(l, w, groupId, 'twosrc');
+    // 归属行直插：会话 sess-twosrc-owner 归 W（owner）与 X（target）——与委派账本里的会话互不相干
+    db.prepare(`INSERT INTO session_owners (session_id, group_id, workspace_name, owner_node_id, target_node_id, created_at)
+      VALUES ('sess-twosrc-owner', ?, 'ws-twosrc', ?, ?, ?)`).run(groupId, w.nodeId, x.nodeId, Date.now());
+
+    // 正向对照：账本源照常（L 对委派会话）、归属源照常（W 对自己登记的会话）——上方拒绝不是链路问题
+    await eventsRoundTrip(l, w, sessionId, 1);
+    await eventsRoundTrip(w, x, 'sess-twosrc-owner', 1);
+
+    // 负向①：W 是归属行的所有者——这不给它委派会话的访问权（委派会话仍只认账本发起方 L）
+    const wOnDeleg = errOf(await callRpc(w, RPC.session.events, eventsReq(w, sessionId, { limit: 50 })));
+    expect(wOnDeleg.code).toBe('forbidden');
+    // 负向②：L 是委派发起方——这不给它归属会话的访问权（归属会话仍只认登记的发起方 W）
+    const lOnOwned = errOf(await callRpc(l, RPC.session.events, eventsReq(x, 'sess-twosrc-owner', { limit: 50 })));
+    expect(lOnOwned.code).toBe('forbidden');
+    expect(lOnOwned.message).toBe(wOnDeleg.message); // 同码同文
+    await settle();
+    expect(sessionReqs(w)).toHaveLength(1); // 只有对照的那一轮（L→W 的账本源往返；第二轮 W 是调用方）
+    expect(sessionReqs(x)).toHaveLength(1); // 归属源往返转发给了 X
+    l.ws.close(); w.ws.close(); x.ws.close();
+  });
 });
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -535,7 +559,7 @@ describe('授权（委派发起方 + 会话精确匹配 + 每次复核同组）'
 // ────────────────────────────────────────────────────────────────────────────
 
 describe('守卫与载荷形状校验', () => {
-  it('调用方协议 1.14.0 → 三老方法被分发守卫降级 unsupported_method{requiredMinor:15}；四新方法（A2 前未登记 handler）unknown_method', async () => {
+  it('调用方协议 1.14.0 → 三老方法 unsupported_method{requiredMinor:15}；四新方法 unsupported_method{requiredMinor:16}（handler 已登记，门槛先于 handler）', async () => {
     // 1.14 节点建组、委派照常（基线方法）——只在调 session.* 时被分发守卫挡下
     const old = await connect('old-caller', '1.14.0');
     const w = await connect('old-target');
@@ -552,23 +576,18 @@ describe('守卫与载荷形状校验', () => {
     await old.next((e) => e.kind === 'evt' && e.method === EVT.taskProgress
       && (e.payload as { taskId: string }).taskId === taskId);
 
-    // 门槛按方法现读：三老方法（已登记 handler）被分发守卫降级 unsupported_method{15}；
-    // 1.16.0 四新方法的门槛常量已入表（16），但 hub 分发表尚未登记 handler（任务 A2 落地）——
-    // 分发先查表后过门槛（server.ts），此刻落到 unknown_method。A2 之后这里应收紧为
-    // unsupported_method{requiredMinor:16}（与三老方法同一分支）。
+    // 门槛按方法现读：三老方法（1.15）与四新方法（1.16）各自登记的 requiredMinor——
+    // handler 已全部登记（1.16.0 起 open / intervene / interventions / answer 进分发表），
+    // 分发先查表后过门槛，七方法都落 unsupported_method 可读降级（载荷带 method/requiredMinor）
     for (const method of SESSION_METHODS) {
       const r = await callRpc(old, method, method === RPC.session.send
         ? { targetNodeId: w.nodeId, sessionId: 'sess-old', body: 'hi', clientMessageId: 'c1' }
         : { targetNodeId: w.nodeId, sessionId: 'sess-old', limit: 50 });
       const e = errOf(r);
       const legacy = method === RPC.session.send || method === RPC.session.stop || method === RPC.session.events;
-      if (legacy) {
-        expect(e.code, method).toBe('unsupported_method');
-        expect(e.method, method).toBe(method);
-        expect(e.requiredMinor, method).toBe(15);
-      } else {
-        expect(e.code, method).toBe('unknown_method');
-      }
+      expect(e.code, method).toBe('unsupported_method');
+      expect(e.method, method).toBe(method);
+      expect(e.requiredMinor, method).toBe(legacy ? 15 : 16);
     }
     // 对照：同一 1.14 节点调基线方法照常——守卫只对新方法生效
     expectOk(await callRpc(old, RPC.task.list, { groupId }));

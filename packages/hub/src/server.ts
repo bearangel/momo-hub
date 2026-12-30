@@ -97,9 +97,12 @@ export function createHubServer(opts: CreateHubServerOpts): HubServer {
   const viewRouter = new RemoteViewRouter(db, registry, {
     ...(opts.viewForwardTimeoutMs !== undefined ? { forwardTimeoutMs: opts.viewForwardTimeoutMs } : {}),
   });
-  // 远端会话路由器（1.15.0：session.send/stop/events 定向透传 + 挂起按转发 id 对账——同生命周期单例）
+  // 远端会话路由器（1.15.0：session.send/stop/events 定向透传 + 挂起按转发 id 对账——同生命周期单例；
+  // 1.16.0 起 session.open 也经挂起转发、intervene/interventions/answer 在路由器内本地落账不挂起，
+  // 并注入「允许本组查看」开关读端口——open 的前置拒绝与 group.list 的 allowsView 投影共用同一内存态）
   const sessionRouter = new SessionRouter(db, registry, {
     ...(opts.sessionForwardTimeoutMs !== undefined ? { forwardTimeoutMs: opts.sessionForwardTimeoutMs } : {}),
+    viewConsentOf: (id) => viewRouter.consentOf(id),
   });
   // 存活 socket 登记：close() 据此排空 close 处理器——M2d 起离线钩子查库
   // （delegations），晚到的 close 事件若越过 close() 落在嵌入方 db.close() 之后，
@@ -117,13 +120,17 @@ export function createHubServer(opts: CreateHubServerOpts): HubServer {
   void app.register(websocket, { options: { maxPayload: HUB_WS_MAX_PAYLOAD_BYTES } });
   // ws RPC 分发表 = 组管理六方法 + M2c 镜像域两方法 + M2d 委派域四方法（M3.1 增
   // task.answer）+ M2e 查看域十方法（八公开 view.*〔M3.2 增 workspaces/files〕+
-  // 私有上行 view.consent/view.tail）+ 1.15.0 远端会话域三方法（session.send/stop/events）。
+  // 私有上行 view.consent/view.tail）+ 远端会话域七方法（1.15.0 三转发方法
+  // session.send/stop/events + 1.16.0 四新方法：session.open 经挂起转发建会，
+  // intervene/interventions/answer 在 handler 内本地落账、不转发不挂起）。
   // workspace.snapshots/task.list 无组角色限制不进 LEADER_ONLY_METHODS 守卫直通；
   // workspace.mirror/task.delegate/task.cancel/task.answer/view.* 八方法 leader-only
   // 由守卫层校验（task.cancel/task.answer 提取器按 taskId 查 delegations 回填
   // groupId——M2d T9 / M3.1 回填；view.* 提取器载荷 groupId 优先、缺省按
   // targetNodeId 查「leader 与 target 同组」——M2e T13 回填 + M3.2 groupId 路径）；
-  // view.consent/view.tail 为节点上行（非 leader-only），不进守卫。
+  // view.consent/view.tail 为节点上行（非 leader-only），不进守卫；session.* 七方法
+  // 全部非 leader-only（沿 task.steer 先例——权限锚在 handler：转发类的授权 SQL /
+  // open 的组长与主从组校验 / 干预类的会话锚，session.ts）。
   const viewHandler = (method: string): GroupHandler => (ctx, payload) => viewRouter.handleView(ctx, method, payload);
   const RPC_HANDLERS: Record<string, GroupHandler> = {
     ...GROUP_HANDLERS,
@@ -162,12 +169,20 @@ export function createHubServer(opts: CreateHubServerOpts): HubServer {
     [RPC.view.files]: viewHandler(RPC.view.files),
     [VIEW_WIRE.consent]: (ctx, payload) => viewRouter.handleConsent(ctx, payload),
     [VIEW_WIRE.tail]: (ctx, payload) => viewRouter.handleTail(ctx, payload),
-    // 1.15.0 远端会话：发起方（委派 by_node_id）特权——非 leader-only，不入守卫表
-    // （沿 task.steer 先例——peer 组发起方未必是组长；权限锚在 handler 的授权 SQL，
-    // session.handleSession：会话精确匹配 + 每次复核双方仍在组）
+    // 1.15.0 远端会话三转发方法：发起方（委派 by_node_id / 归属 owner_node_id）特权——
+    // 非 leader-only，不入守卫表（沿 task.steer 先例——peer 组发起方未必是组长；权限锚在
+    // handler 的授权 SQL，session.handleSession：会话精确匹配 + 每次复核双方仍在组）
     [RPC.session.send]: (ctx, payload) => sessionRouter.handleSession(ctx, RPC.session.send, payload),
     [RPC.session.stop]: (ctx, payload) => sessionRouter.handleSession(ctx, RPC.session.stop, payload),
     [RPC.session.events]: (ctx, payload) => sessionRouter.handleSession(ctx, RPC.session.events, payload),
+    // 1.16.0 远端会话四新方法（步 2「请求转发」+ 步 3「直接新建」）：session.open 转发建会
+    // （CONTROL 超时 + 成功应答登记归属行）；intervene / interventions / answer 在 hub 本地
+    // 落 session_interventions 表、不转发不挂起。均非 leader-only，不入守卫表（权限锚在
+    // handler：open 的组长/主从组校验、干预三方法的会话锚——session.ts）
+    [RPC.session.open]: (ctx, payload) => sessionRouter.handleSession(ctx, RPC.session.open, payload),
+    [RPC.session.intervene]: (ctx, payload) => sessionRouter.handleSession(ctx, RPC.session.intervene, payload),
+    [RPC.session.interventions]: (ctx, payload) => sessionRouter.handleSession(ctx, RPC.session.interventions, payload),
+    [RPC.session.answer]: (ctx, payload) => sessionRouter.handleSession(ctx, RPC.session.answer, payload),
   };
   // 路由必须挂在 websocket 插件之后的 register 里：fastify 5.12 的 onRoute 钩子在 .get()
   // 调用时同步跑，而 register() 的插件加载推迟到 ready()——直接紧跟 register(websocket)
@@ -222,10 +237,13 @@ export function createHubServer(opts: CreateHubServerOpts): HubServer {
         if (env.kind === 'res') {
           // 上行 res 按 method 分流：task.report → 委派上报（M2d）；task.answer →
           // 代答转发对账（M3.1，id=转发 id 关联）；view.* 八方法 → 查看转发对账
-          // （M2e，id=转发 id 关联）；session.* 三方法 → 远端会话转发对账（1.15.0，
-          // id=转发 id 关联）；其余 → 镜像回执（M2c，唯一其余合法项）。
+          // （M2e，id=转发 id 关联）；session.* 七方法 → 远端会话对账（id=转发 id 关联）；
+          // 其余 → 镜像回执（M2c，唯一其余合法项）。
           // 未匹配（迟到/重复/伪造/未知 method）由各路由器静默忽略。
           // hello 前的 res 不可能有对账项，一并忽略。
+          // 注：session.* 里只有 open/send/stop/events 经挂起转发有对账项；
+          // intervene/interventions/answer 在 hub 本地处理不挂起（1.16.0）——其方法名
+          // 分流到 acceptSessionRes 后按未知转发 id 静默丢弃（无害，防伪造 res 结算）。
           if (session.helloDone) {
             if (env.method === TASK_WIRE.report) delegationRouter.acceptReport(session.nodeId, env);
             else if (env.method === RPC.task.answer) delegationRouter.acceptAnswerRes(session.nodeId, env);
@@ -332,7 +350,10 @@ export function createHubServer(opts: CreateHubServerOpts): HubServer {
             }
             void (async () => {
               try {
-                const out = await handler({ db, registry, nodeId: session.nodeId }, env.payload);
+                const out = await handler(
+                  { db, registry, nodeId: session.nodeId, viewConsentOf: (id) => viewRouter.consentOf(id) },
+                  env.payload,
+                );
                 sendRes(env.id, env.method, out.ok, out.ok ? out.payload : out.error);
               } catch (err) {
                 logger.warn('RPC 处理异常', { method: env.method, err });

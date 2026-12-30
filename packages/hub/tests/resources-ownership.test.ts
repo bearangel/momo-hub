@@ -442,11 +442,11 @@ describe('迁移 v8（resources.owner_node_id）', () => {
     expect(cols).toContain('owner_node_id');
     const legacy = d2.prepare('SELECT owner_node_id FROM resources WHERE slug = ?').get('v7-legacy') as { owner_node_id: string | null };
     expect(legacy.owner_node_id).toBeNull(); // 存量保持 NULL（开放认领）
-    expect(d2.prepare("SELECT value FROM hub_meta WHERE key = 'schema_version'").get()).toEqual({ value: '12' });
+    expect(d2.prepare("SELECT value FROM hub_meta WHERE key = 'schema_version'").get()).toEqual({ value: '13' });
     // 再重开幂等：迁移不重复执行（列不被重复 ALTER 炸）
     d2.close();
     const d3 = openHubDatabase(dir);
-    expect(d3.prepare("SELECT value FROM hub_meta WHERE key = 'schema_version'").get()).toEqual({ value: '12' });
+    expect(d3.prepare("SELECT value FROM hub_meta WHERE key = 'schema_version'").get()).toEqual({ value: '13' });
     d3.close();
   });
 });

@@ -17,6 +17,9 @@ export interface GroupHandlerContext {
   registry: NodeRegistry;
   /** 调用方节点 id（鉴权身份，非载荷自称） */
   nodeId: string;
+  /** 「允许本组查看」开关读端口（1.16.0，可选——server 装配注入 RemoteViewRouter.consentOf，
+   *  直接驱动的单测可省）：group.list 的 allowsView 投影消费；未注入 / 未上报过时成员不带键。 */
+  viewConsentOf?: (nodeId: string) => boolean | undefined;
 }
 
 /** ws RPC handler 签名：同步或异步皆可（异步首例 = M2c workspace.mirror——
@@ -291,6 +294,12 @@ const handleList: GroupHandler = (ctx) => {
         online: conn !== undefined,
         ...(conn !== undefined ? { protoVer: conn.peerProtoVer } : {}),
       };
+      // allowsView（1.16.0）：在线成员的「允许本组查看」开关投影——hub 内存态（consent 端口），
+      // 未上报过省略键（旧形状零变化）；离线成员不带键（开关随断连清除）。
+      if (conn !== undefined && ctx.viewConsentOf !== undefined) {
+        const allowsView = ctx.viewConsentOf(m.node_id);
+        if (allowsView !== undefined) member.allowsView = allowsView;
+      }
       if (g.mode === 'peer') {
         const binding = bindingStmt.get(g.id, m.node_id) as
           | { workspace_name: string; accepts_mirror: number }

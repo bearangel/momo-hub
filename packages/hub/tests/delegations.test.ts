@@ -1493,7 +1493,7 @@ describe('审计日志', () => {
 // ────────────────────────────────────────────────────────────────────────────
 
 describe('db v10 schema（任务生命周期 v2）', () => {
-  it('v10 后 delegations 含 run_no/submitted_at/accepted_at；delegation_interventions 列集齐全 + 索引在场 + schema_version=12', () => {
+  it('v10 后 delegations 含 run_no/submitted_at/accepted_at；delegation_interventions 列集齐全 + 索引在场 + schema_version=13', () => {
     const delegCols = (db.prepare('PRAGMA table_info(delegations)').all() as Array<{ name: string }>).map((c) => c.name);
     expect(delegCols).toEqual(expect.arrayContaining(['run_no', 'submitted_at', 'accepted_at']));
 
@@ -1506,8 +1506,8 @@ describe('db v10 schema（任务生命周期 v2）', () => {
     const idx = db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_delegation_interventions_delegation'").get();
     expect(idx).toBeDefined();
     // schema_version = MIGRATIONS 条目数（v1/v2 各两表两条——非注释块号）：
-    // 1.10.0 v9 后为 11（resources-unpublish 同款算法），1.11.0 v10 后为 12
-    expect((db.prepare("SELECT value FROM hub_meta WHERE key = 'schema_version'").get() as { value: string }).value).toBe('12');
+    // 1.10.0 v9 后为 11（resources-unpublish 同款算法），1.11.0 v10 后为 12，1.16.0 v11 后为 13
+    expect((db.prepare("SELECT value FROM hub_meta WHERE key = 'schema_version'").get() as { value: string }).value).toBe('13');
   });
 
   it('delegation_interventions 可插行；(delegation_id, status) 查询走专用索引（EXPLAIN QUERY PLAN）', () => {
@@ -1546,15 +1546,15 @@ describe('db v10 schema（任务生命周期 v2）', () => {
     leader.ws.close(); target.ws.close();
   });
 
-  it('幂等：已 v10 库重复打开零迁移（schema_version 稳定 12，重复 ALTER 不炸）', () => {
+  it('幂等：当前库重复打开零迁移（schema_version 稳定 13，重复 ALTER 不炸）', () => {
     const dir2 = mkdtempSync(join(tmpdir(), 'momo-hub-v10-'));
     const first = openHubDatabase(dir2);
     const ver = (d: ReturnType<typeof openHubDatabase>) =>
       (d.prepare("SELECT value FROM hub_meta WHERE key = 'schema_version'").get() as { value: string }).value;
-    expect(ver(first)).toBe('12');
+    expect(ver(first)).toBe('13');
     first.close();
     const second = openHubDatabase(dir2);
-    expect(ver(second)).toBe('12');
+    expect(ver(second)).toBe('13');
     // 数据存活：干预表结构与索引重开后仍在
     expect((second.prepare('PRAGMA table_info(delegation_interventions)').all() as unknown[]).length).toBe(11);
     second.close();

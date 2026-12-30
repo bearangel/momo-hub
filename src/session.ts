@@ -79,7 +79,7 @@ export interface SessionEventsRes {
 /** session.open 的建会目标：单智能体（agentSlug）或临时团队（team——members 1..SESSION_OPEN_MEMBERS_MAX、恰一个队长）。 */
 export type SessionOpenTarget = { agentSlug: string } | { team: { members: Array<{ name: string; isLeader: boolean }> } };
 /** 组长 → hub（转发到目标节点）新建远端会话。 */
-export interface SessionOpenReq { groupId: string; targetNodeId: string; workspaceName: string; target: SessionOpenTarget; title?: string }
+export interface SessionOpenReq extends SessionFromNode { groupId: string; targetNodeId: string; workspaceName: string; target: SessionOpenTarget; title?: string }
 /** 子节点建会成功应答（agents 为该会话实际拉起的智能体投影）。 */
 export interface SessionOpenRes { session: { sessionId: string; title: string; agents: SessionRemoteAgent[] } }
 /** 组员（会话执行节点）→ hub：会话级人工请求上报（hub 落账并给所有者发 session.intervention 事件，不挂起）。 */

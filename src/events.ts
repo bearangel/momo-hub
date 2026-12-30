@@ -41,8 +41,9 @@ export const EVT = {
   // 委派两类远端会话共用的会话级人工请求通道——session.intervention 定向→会话所有者
   // （载荷 { sessionId, intervention }，镜像自子节点 session.intervene 上报）、
   // session.interventionAnswered 定向→执行节点（载荷 { sessionId, interventionId,
-  // answer, answeredBy }，所有者代答后 first-wins 落账的回执）；载荷接口随 hub
-  // 实现任务落本文件，此处只登记事件名（studio 镜像按名对齐）。
+  // answer, answeredBy }，所有者代答后 first-wins 落账的回执）；此处只登记事件名
+  // （studio 镜像按名对齐）——两个事件的载荷形状见 hub 实现导出的
+  // SessionInterventionEvent / SessionInterventionAnsweredEvent（packages/hub/src/session.ts）。
   sessionIntervention: 'session.intervention',
   sessionInterventionAnswered: 'session.interventionAnswered',
 } as const;

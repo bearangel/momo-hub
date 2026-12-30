@@ -86,7 +86,8 @@ describe('协议源码形态锁', () => {
       'SessionAnswerReq', 'SessionAnswerRes',
     ];
     const exported = [...protocolSource('session.ts').matchAll(/^export (?:const|interface|type) (\w+)/gm)].map((m) => m[1] ?? '');
-    expect(exported.filter((n) => designOrder.includes(n))).toEqual(designOrder);
+    // 精确集合 + 顺序：多一个导出、少一个、顺序变都红（不再先过滤再比）
+    expect(exported).toEqual([...designOrder, 'SESSION_EVENTS_FORWARD_TIMEOUT_MS', 'SESSION_CONTROL_FORWARD_TIMEOUT_MS']);
     const at = (name: string): number => exported.indexOf(name);
     expect(at('SESSION_EVENTS_FORWARD_TIMEOUT_MS'), 'SESSION_EVENTS_FORWARD_TIMEOUT_MS 应在 SessionEventsRes 之后').toBeGreaterThan(at('SessionEventsRes'));
     expect(at('SESSION_CONTROL_FORWARD_TIMEOUT_MS'), 'SESSION_CONTROL_FORWARD_TIMEOUT_MS 应在 SessionEventsRes 之后').toBeGreaterThan(at('SessionEventsRes'));

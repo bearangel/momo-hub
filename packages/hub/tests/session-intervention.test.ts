@@ -8,17 +8,23 @@
 // session.interventionAnswered（在线 delivered:true、离线 delivered:false 行仍落账）/
 // InterventionAnswer.scope 白名单透传（workspace/forever 进 answer_json 与事件、
 // bogus 静默丢弃不报错）/ 所有者离线重连对账（session.interventions 列出 pending）/
-// hub 重启后两张表仍在。
+// hub 重启后两张表仍在 / 终审修复波：所有者侧版本门（1.15 所有者 → node_unsupported
+// 零落行零事件、离线不拦）、干预锚多行取行确定（ORDER BY created_at, anchor_id）、
+// 事件投递有界等待（sendTo 永不回调 → 应答 1.5 秒内返回）、forbidden 留日志、
+// 归属源执行节点退组收回所有者的 interventions。
 import WebSocket from 'ws';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { openHubDatabase } from '../src/db';
 import { ensureHubIdentity } from '../src/identity';
 import { enrollNode } from '../src/auth';
 import { createHubServer, type HubServer } from '../src/server';
+import { SessionRouter } from '../src/session';
+import type { NodeRegistry } from '../src/registry';
+import { logger } from '../src/logger';
 import {
   EVT, PROTOCOL_VERSION, RPC, TASK_WIRE, encodeEnvelope, makeRequest, parseEnvelope,
   type Envelope, type InterventionRequest,
@@ -101,9 +107,10 @@ async function eventAt(client: Client, method: string, nth: number): Promise<Env
 
 // ── 夹具 ──
 
-/** lf 组夹具（session.test.ts setupLfGroup 同款）：L（组长）建组，W 与旁观者 X 凭同一邀请码入组。 */
-async function setupLfGroup(pref: string): Promise<{ l: Client; w: Client; x: Client; groupId: string }> {
-  const l = await connect(`${pref}-leader`);
+/** lf 组夹具（session.test.ts setupLfGroup 同款）：L（组长）建组，W 与旁观者 X 凭同一邀请码入组。
+ *  leaderProtoVer：L 的 hello 协议版本（默认 1.16.0；所有者侧版本门用例传 1.15.0 造旧所有者）。 */
+async function setupLfGroup(pref: string, leaderProtoVer: string = PROTOCOL_VERSION): Promise<{ l: Client; w: Client; x: Client; groupId: string }> {
+  const l = await connect(`${pref}-leader`, leaderProtoVer);
   const w = await connect(`${pref}-worker`);
   const x = await connect(`${pref}-bystander`);
   const created = await callRpc(l, RPC.group.create, { groupName: `请求转发-${pref}` });
@@ -258,14 +265,14 @@ describe('session.intervene 上报与事件', () => {
     const count = (db.prepare('SELECT COUNT(*) AS n FROM session_interventions WHERE id = ?').get(intervention.interventionId) as { n: number }).n;
     expect(count).toBe(1);
 
-    // 组长代答后重投 → accepted:false + disposition/answer（不走错误码）
+    // 组长代答后重投 → accepted:false + disposition/answer/answeredBy（不走错误码）
     expect(resPayload(await callRpc(l, RPC.session.answer, {
       groupId, targetNodeId: w.nodeId, sessionId, interventionId: intervention.interventionId,
       answer: { decision: 'deny' },
     })).disposition).toBe('answered');
     await w.next((e) => e.kind === 'evt' && e.method === EVT.sessionInterventionAnswered);
     const re = resPayload(await callRpc(w, RPC.session.intervene, { groupId, ownerNodeId: l.nodeId, sessionId, intervention }));
-    expect(re).toEqual({ accepted: false, delivered: false, disposition: 'answered', answer: { decision: 'deny' } });
+    expect(re).toEqual({ accepted: false, delivered: false, disposition: 'answered', answer: { decision: 'deny' }, answeredBy: l.nodeId });
 
     // 同 id 另一会话 → conflict（跨会话复用；归属行直插第二会话，W 同为其执行节点）
     seedOwnerRow('sess-iv-idem-b', groupId, l.nodeId, w.nodeId);
@@ -312,6 +319,81 @@ describe('session.intervene 上报与事件', () => {
     expect(l.inbox.filter((evt) => evt.kind === 'evt' && evt.method === EVT.sessionIntervention)).toHaveLength(1); // 无新事件
     expect(ivRow(intervention.interventionId)?.status).toBe('cancelled'); // 行不动
     l.ws.close(); w.ws.close();
+  });
+});
+
+// ────────────────────────────────────────────────────────────────────────────
+// 所有者侧版本门 + forbidden 日志（终审修复波 I1 / M5）
+// ────────────────────────────────────────────────────────────────────────────
+
+describe('session.intervene 所有者侧版本门（混合版本窗口）', () => {
+  it('所有者以 1.15.0 在线 → node_unsupported（message 带对端版本与所需版本 1.16）、零落行零事件——1.15 所有者读不懂 session.intervention，照常落行会把请求静默吞掉；正向对照：所有者 1.16.0 的组照常受理', async () => {
+    // 归属行直插：1.15 的所有者自己发不了 session.open（调用方门槛 unsupported_method），
+    // 混合版本窗口里的真实形态就是「1.16 执行节点 + 1.15 所有者 + 既有会话」
+    const { l, w, x, groupId } = await setupLfGroup('iv-oldowner', '1.15.0');
+    seedOwnerRow('sess-iv-oldowner', groupId, l.nodeId, w.nodeId);
+    const intervention = mkIntervention();
+
+    const e = errOf(await callRpc(w, RPC.session.intervene, { groupId, ownerNodeId: l.nodeId, sessionId: 'sess-iv-oldowner', intervention }));
+    expect(e.code).toBe('node_unsupported');
+    expect(e.message).toContain('1.15.0');
+    expect(e.message).toContain('1.16');
+    // 零落行、零事件：请求没有进入任何落账路径
+    expect(ivRow(intervention.interventionId)).toBeUndefined();
+    await settle();
+    expect(l.inbox.filter((ev) => ev.kind === 'evt' && ev.method === EVT.sessionIntervention)).toHaveLength(0);
+
+    // 正向对照：所有者 1.16.0 的新组照常受理（拒绝只来自版本门，不是链路问题）
+    const ok = await setupLfGroup('iv-newowner');
+    const sessionIdOk = await openDirectSession(ok.l, ok.w, ok.groupId, 'iv-newowner');
+    const r = resPayload(await callRpc(ok.w, RPC.session.intervene, { groupId: ok.groupId, ownerNodeId: ok.l.nodeId, sessionId: sessionIdOk, intervention: mkIntervention() }));
+    expect(r).toEqual({ accepted: true, delivered: true });
+    await ok.l.next((ev) => ev.kind === 'evt' && ev.method === EVT.sessionIntervention);
+    l.ws.close(); w.ws.close(); x.ws.close();
+    ok.l.ws.close(); ok.w.ws.close(); ok.x.ws.close();
+  });
+
+  it('所有者离线不拦版本门：所有者断开后上报照常落 pending 行（等重连对账——离线语义优先，与 task 干预的离线容忍一致）', async () => {
+    const { l, w, x, groupId } = await setupLfGroup('iv-oldowner-off', '1.15.0');
+    seedOwnerRow('sess-iv-oldowner-off', groupId, l.nodeId, w.nodeId);
+    l.ws.close();
+    await w.next((e) => e.kind === 'evt' && e.method === EVT.nodeOffline && (e.payload as { nodeId: string }).nodeId === l.nodeId);
+    const intervention = mkIntervention();
+    const r = resPayload(await callRpc(w, RPC.session.intervene, { groupId, ownerNodeId: l.nodeId, sessionId: 'sess-iv-oldowner-off', intervention }));
+    expect(r).toEqual({ accepted: true, delivered: false });
+    expect(ivRow(intervention.interventionId)?.status).toBe('pending');
+    w.ws.close(); x.ws.close();
+  });
+});
+
+describe('干预三方法 forbidden 留日志（M5）', () => {
+  it('三个方法的拒绝各一条 warn，字段恰为 method / callerNodeId / sessionId，消息与 meta 都不带载荷（与 send/stop/events 的拒绝日志同口径）', async () => {
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    try {
+      const { l, w, x, groupId } = await setupLfGroup('iv-log');
+      const sessionId = await openDirectSession(l, w, groupId, 'iv-log');
+      const intervention = mkIntervention();
+      // 旁观者 x 对三个方法各调一次 → 各自的 forbidden warn
+      await callRpc(x, RPC.session.intervene, { groupId, ownerNodeId: l.nodeId, sessionId, intervention });
+      await callRpc(x, RPC.session.interventions, { groupId, sessionId });
+      await callRpc(x, RPC.session.answer, { groupId, targetNodeId: w.nodeId, sessionId, interventionId: intervention.interventionId, answer: { decision: 'approve' } });
+      await settle();
+
+      const denied = warn.mock.calls.filter(([msg]) => typeof msg === 'string' && msg.startsWith('会话干预'));
+      expect(denied.map(([msg]) => msg)).toEqual([
+        '会话干预被拒：调用方不是该远端会话的执行节点，或 ownerNodeId 与登记的所有者不符',
+        '会话干预清单被拒：调用方不是该远端会话的发起方或执行节点，或任一方已退组',
+        '会话干预代答被拒：调用方不是该远端会话的登记所有者，或任一方已退组',
+      ]);
+      for (const [msg, meta] of denied) {
+        expect(Object.keys(meta as Record<string, unknown>).sort(), String(msg)).toEqual(['callerNodeId', 'method', 'sessionId']);
+        expect(JSON.stringify([msg, meta]), '载荷不出现在日志参数里').not.toContain(intervention.interventionId);
+        expect(JSON.stringify([msg, meta])).not.toContain(intervention.title);
+      }
+      l.ws.close(); w.ws.close(); x.ws.close();
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
 
@@ -370,6 +452,29 @@ describe('session.answer 代答', () => {
     expect(r).toEqual({ disposition: 'answered', delivered: false });
     expect(ivRow(intervention.interventionId)?.status).toBe('answered');
     l.ws.close();
+  });
+
+  it('重连取答案带答复者（D5，双节点真机验收）：执行节点对已答行重投 session.intervene → 应答带 answer + answeredBy，answeredBy 与实时事件 session.interventionAnswered 的是同一个答复者——否则子节点只能把补答记成 remote:hub', async () => {
+    const { l, w, groupId } = await setupLfGroup('ans-d5');
+    const sessionId = await openDirectSession(l, w, groupId, 'ans-d5');
+    const intervention = mkIntervention();
+    expectOk(await callRpc(w, RPC.session.intervene, { groupId, ownerNodeId: l.nodeId, sessionId, intervention }));
+    await l.next((e) => e.kind === 'evt' && e.method === EVT.sessionIntervention);
+
+    // 实时路径：代答事件带 answeredBy
+    const ans = resPayload(await callRpc(l, RPC.session.answer, {
+      groupId, targetNodeId: w.nodeId, sessionId, interventionId: intervention.interventionId,
+      answer: { decision: 'approve' },
+    }));
+    expect(ans).toEqual({ disposition: 'answered', delivered: true });
+    const evt = await w.next((e) => e.kind === 'evt' && e.method === EVT.sessionInterventionAnswered);
+    const eventAnsweredBy = (evt.payload as { answeredBy: string }).answeredBy;
+    expect(eventAnsweredBy).toBe(l.nodeId);
+
+    // 补答路径：执行节点重连后对已答行重投 → 答案与**同一个**答复者一并带回
+    const re = resPayload(await callRpc(w, RPC.session.intervene, { groupId, ownerNodeId: l.nodeId, sessionId, intervention }));
+    expect(re).toEqual({ accepted: false, delivered: false, disposition: 'answered', answer: { decision: 'approve' }, answeredBy: eventAnsweredBy });
+    l.ws.close(); w.ws.close();
   });
 
   it('answer 跨会话指认 → stale（UPDATE 带 session_id 条件：同 id 挂在另一会话时本会话的代答改写不到它）', async () => {
@@ -579,6 +684,37 @@ describe('干预三方法授权方向', () => {
     expect(errOf(await callRpc(g.l, RPC.session.interventions, { groupId: g.groupId, sessionId })).code).toBe('forbidden');
     g.l.ws.close(); g.w.ws.close(); g.x.ws.close();
   });
+
+  it('干预锚退组收回（归属源）：执行节点（目标）退组后，所有者的 session.interventions → forbidden（归属支 target-EXISTS 是决定分支——归属源此前只锁过执行节点自己被拒的一端）', async () => {
+    const g = await setupLfGroup('ancleave-own-t');
+    const sessionId = await openDirectSession(g.l, g.w, g.groupId, 'ancleave-own-t');
+    const iv = mkIntervention();
+    expectOk(await callRpc(g.w, RPC.session.intervene, { groupId: g.groupId, ownerNodeId: g.l.nodeId, sessionId, intervention: iv }));
+    await g.l.next((e) => e.kind === 'evt' && e.method === EVT.sessionIntervention);
+    const listOk = resPayload(await callRpc(g.l, RPC.session.interventions, { groupId: g.groupId, sessionId })) as { interventions: unknown[] };
+    expect(listOk.interventions).toHaveLength(1); // 对照：双方在组时照常
+    expectOk(await callRpc(g.w, RPC.group.leave, { groupId: g.groupId })); // 执行节点非组长，直接退
+    expect(errOf(await callRpc(g.l, RPC.session.interventions, { groupId: g.groupId, sessionId })).code).toBe('forbidden');
+    g.l.ws.close(); g.w.ws.close(); g.x.ws.close();
+  });
+
+  it('干预锚同会话多行取行确定（M1）：归属行先建（created_at 更早）→ 按归属锚判方向放行 W 上报——同 sessionId 再挂一条 by=W/target=X 的委派账本行（created_at 更晚），没有 ORDER BY 时 UNION 的账本支先行会把方向判成 X 而误拒', async () => {
+    const g = await setupLfGroup('anchor-order');
+    const sessionId = await openDirectSession(g.l, g.w, g.groupId, 'anchor-order'); // 归属锚：owner=L / target=W（先建、created_at 更早）
+    // 同 sessionId 直插一条委派账本行：两端都含 W（by=W 满足「调用方是两端之一」），但方向不同——
+    // 该锚的 target 是 X，W 上报会被拒。两行都合法，选哪行就是行为。
+    const now = Date.now();
+    db.prepare(`INSERT INTO delegations
+      (task_id, group_id, workspace_name, target_node_id, by_node_id, title, status, session_id, created_at, updated_at)
+      VALUES (?, ?, 'ws-anchor-order', ?, ?, '锚排序锁', 'running', ?, ?, ?)`)
+      .run(`task-anchor-order-${now}`, g.groupId, g.x.nodeId, g.w.nodeId, sessionId, now + 60_000, now + 60_000);
+
+    const iv = mkIntervention();
+    const r = resPayload(await callRpc(g.w, RPC.session.intervene, { groupId: g.groupId, ownerNodeId: g.l.nodeId, sessionId, intervention: iv }));
+    expect(r).toEqual({ accepted: true, delivered: true }); // 取 created_at 更早的归属锚：target=W → 放行
+    await g.l.next((e) => e.kind === 'evt' && e.method === EVT.sessionIntervention);
+    g.l.ws.close(); g.w.ws.close(); g.x.ws.close();
+  });
 });
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -619,5 +755,50 @@ describe('载荷校验与重启持久性', () => {
     expect((db2.prepare('SELECT COUNT(*) AS n FROM session_owners').get() as { n: number }).n).toBe(owners);
     expect((db2.prepare('SELECT COUNT(*) AS n FROM session_interventions').get() as { n: number }).n).toBe(ivs);
     db2.close();
+  });
+});
+
+// ────────────────────────────────────────────────────────────────────────────
+// 事件投递的有界等待（M3，直接驱动 SessionRouter + 假 registry）：
+// sendTo 的回调要对端 socket 冲刷才回——所有者正慢速接收时，intervene / answer 的 RPC
+// 应答会被拖过客户端超时。锁：sendTo 永不回调时应答仍在 1.5 秒有界返回（超时按已发送报）。
+// ────────────────────────────────────────────────────────────────────────────
+
+describe('事件投递有界等待（sendWithDeadline）', () => {
+  it('sendTo 永不回调 → intervene / answer 的应答仍在 1.5 秒内有界返回，载荷按已发送报（accepted/disposition 照常、delivered:true）；行照落（pending / answered）', async () => {
+    const { l, w, groupId } = await setupLfGroup('iv-slow');
+    const sessionId = await openDirectSession(l, w, groupId, 'iv-slow');
+
+    // 假 registry：sendTo 永不回调（对端慢速接收的极端形态）；get 返回 undefined = 所有者
+    // 离线（版本门跳过——离线语义优先，正好覆盖「先落行再投递」的完整路径）
+    const stub = {
+      get: () => undefined,
+      sendTo: () => new Promise<never>(() => {}),
+    } as unknown as NodeRegistry;
+    const router = new SessionRouter(db, stub);
+
+    vi.useFakeTimers();
+    try {
+      const pendingIv = router.handleSession({ db, registry: stub, nodeId: w.nodeId }, RPC.session.intervene, {
+        groupId, ownerNodeId: l.nodeId, sessionId, intervention: mkIntervention(),
+      });
+      await vi.advanceTimersByTimeAsync(1500); // 恰好到 1.5 秒 deadline——它不响的话下面的 await 会挂到用例超时
+      expect(await pendingIv).toEqual({ ok: true, payload: { accepted: true, delivered: true } });
+
+      // answer 走同一个 helper：先真落一条 pending 行，所有者代答 → 有界返回
+      db.prepare(`INSERT INTO session_interventions
+        (id, session_id, kind, status, payload_json, answer_json, answered_by, answered_at, created_at, updated_at)
+        VALUES ('iv-slow-answer', ?, 'question', 'pending', ?, NULL, NULL, NULL, ?, ?)`)
+        .run(sessionId, JSON.stringify({ runNo: 1, title: '等待授权', prompt: '请批准' }), Date.now(), Date.now());
+      const pendingAns = router.handleSession({ db, registry: stub, nodeId: l.nodeId }, RPC.session.answer, {
+        groupId, targetNodeId: w.nodeId, sessionId, interventionId: 'iv-slow-answer', answer: { decision: 'approve' },
+      });
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(await pendingAns).toEqual({ ok: true, payload: { disposition: 'answered', delivered: true } });
+      expect(ivRow('iv-slow-answer')?.status).toBe('answered');
+    } finally {
+      vi.useRealTimers();
+    }
+    l.ws.close(); w.ws.close();
   });
 });

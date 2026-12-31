@@ -31,6 +31,10 @@
 //    （协议包 METHOD_REQUIRED_MINOR；session.* 不进 LEADER_ONLY_METHODS——与 task.steer 同例，
 //    权限锚在本 handler 的授权 SQL / 组与角色校验）；目标连接 minor < 门槛由转发前的目标版本门回
 //    node_unsupported（照 delegations.handleAnswer 对目标 worker 的复核写法），不转发。
+//    intervene 另有第三道——所有者侧版本门：所有者在线且 minor < 16 即 node_unsupported 不落行
+//    不发事件（先例 delegations.handleIntervene 的 originKnowsIntervention——1.15 的所有者读不懂
+//    session.intervention 事件，落了行回 delivered:true 也只会被旧所有者整包忽略、请求被静默吞掉；
+//    所有者离线不拦——落 pending 行等重连对账，与 task 干预的离线容忍同语义）。
 // 6) 日志（§5.6）：授权失败 / 目标版本不足 / 超时 / 离线结算各一条 warn，字段只带 method /
 //    callerNodeId / targetNodeId / sessionId（目标版本不足那条另带 targetProtoVer——目标连接 hello
 //    上报的协议版本，非敏感）——不带正文与事件载荷；成功路径不记（归属行登记记 info，同
@@ -42,7 +46,7 @@ import {
   SESSION_OPEN_MEMBERS_MAX, SESSION_OPEN_TITLE_MAX, SESSION_OPEN_WORKSPACE_MAX,
   SESSION_CONTROL_FORWARD_TIMEOUT_MS, SESSION_EVENTS_FORWARD_TIMEOUT_MS, SESSION_EVENTS_PAGE_MAX, SESSION_SEND_BODY_MAX,
   minorOf,
-  type GroupMode, type InterventionAnswer, type InterventionKind, type InterventionRecord,
+  type GroupMode, type EventEnvelope, type InterventionAnswer, type InterventionKind, type InterventionRecord,
   type InterventionRequest, type InterventionStatus, type ResponseEnvelope, type RpcErrorPayload,
 } from 'momo-hub-protocol';
 import type { NodeRegistry } from './registry';
@@ -53,10 +57,12 @@ import { logger } from './logger';
 const err = (code: RpcErrorPayload['code'], message: string): RpcErrorPayload => ({ code, message });
 
 /** 载荷字段长度上界（§5.2）：targetNodeId 64 / sessionId 128 / clientMessageId 128（字符数；
- *  studio 生成的是 UUID，上界只是 hub 自己的载荷卫生——子节点对非 UUID 的值会换成随机 id）。 */
+ *  studio 生成的是 UUID，上界只是 hub 自己的载荷卫生——子节点对非 UUID 的值会换成随机 id）。
+ *  groupId 同界（组 id 也是 hub 侧 UUID，open 的早拒绝只做载荷卫生——真实存在性由 handleOpen 查表）。 */
 const TARGET_NODE_ID_MAX = 64;
 const SESSION_ID_MAX = 128;
 const CLIENT_MESSAGE_ID_MAX = 128;
+const GROUP_ID_MAX = 128;
 
 /** session.open 团队目标成员名的字符上界（1..64）——与 DelegationTeamMember.name 同语义同界
  *  （name = agent 定义名，M5.3 §5.1 口径；hub 侧载荷卫生，子节点解析不到名单里的名字回 not_found）。
@@ -86,19 +92,26 @@ const AUTHORIZED_SQL = `
  *  此刻都仍是该组组成员，且调用方是两端之一（(by OR target) 命中）。行带两端 id，三个方法按
  *  各自方向再判——intervene：调用方 = 执行节点（target）且 ownerNodeId = 登记的发起方；
  *  answer：调用方 = 所有者；interventions：任一端皆可。不命中一律 forbidden 同码同文。
- *  参数依次为 sessionId、调用方 nodeId、调用方 nodeId（两支各绑定一遍）。 */
+ *  参数依次为 sessionId、调用方 nodeId、调用方 nodeId（两支各绑定一遍）。
+ *  同会话可能命中多行（同一 sessionId 挂了多条委派 / 又有归属行）——LIMIT 1 必须配
+ *  ORDER BY created_at, anchor_id 才取行确定（anchor_id 各支取表内主键：task_id / session_id，
+ *  两支内部唯一；同毫秒跨支撞 id 时归属表行按字典序在前——anchor_id 以 'sess-' 起头恒大于
+ *  UUID 的十六进制首字符，与「归属行先建」的建行顺序一致）。 */
 const INTERVENTION_ANCHOR_SQL = `
-  SELECT d.group_id AS group_id, d.by_node_id AS owner_node_id, d.target_node_id AS target_node_id
-  FROM delegations d
-  WHERE d.session_id = ? AND (d.by_node_id = ? OR d.target_node_id = ?)
-    AND EXISTS (SELECT 1 FROM group_members m WHERE m.group_id = d.group_id AND m.node_id = d.by_node_id)
-    AND EXISTS (SELECT 1 FROM group_members m WHERE m.group_id = d.group_id AND m.node_id = d.target_node_id)
-  UNION ALL
-  SELECT o.group_id, o.owner_node_id, o.target_node_id FROM session_owners o
-  WHERE o.session_id = ? AND (o.owner_node_id = ? OR o.target_node_id = ?)
-    AND EXISTS (SELECT 1 FROM group_members m WHERE m.group_id = o.group_id AND m.node_id = o.owner_node_id)
-    AND EXISTS (SELECT 1 FROM group_members m WHERE m.group_id = o.group_id AND m.node_id = o.target_node_id)
-  LIMIT 1
+  SELECT group_id, owner_node_id, target_node_id FROM (
+    SELECT d.group_id AS group_id, d.by_node_id AS owner_node_id, d.target_node_id AS target_node_id,
+           d.created_at AS created_at, d.task_id AS anchor_id
+    FROM delegations d
+    WHERE d.session_id = ? AND (d.by_node_id = ? OR d.target_node_id = ?)
+      AND EXISTS (SELECT 1 FROM group_members m WHERE m.group_id = d.group_id AND m.node_id = d.by_node_id)
+      AND EXISTS (SELECT 1 FROM group_members m WHERE m.group_id = d.group_id AND m.node_id = d.target_node_id)
+    UNION ALL
+    SELECT o.group_id, o.owner_node_id, o.target_node_id, o.created_at, o.session_id
+    FROM session_owners o
+    WHERE o.session_id = ? AND (o.owner_node_id = ? OR o.target_node_id = ?)
+      AND EXISTS (SELECT 1 FROM group_members m WHERE m.group_id = o.group_id AND m.node_id = o.owner_node_id)
+      AND EXISTS (SELECT 1 FROM group_members m WHERE m.group_id = o.group_id AND m.node_id = o.target_node_id)
+  ) ORDER BY created_at ASC, anchor_id ASC LIMIT 1
 `;
 
 function isRecord(x: unknown): x is Record<string, unknown> {
@@ -156,8 +169,8 @@ function parseSessionPayload(
 }
 
 /**
- * session.open 请求形状校验（§4.2，上限常量三件 + 目标形状）：groupId 非空、targetNodeId
- * 1..64、workspaceName 1..SESSION_OPEN_WORKSPACE_MAX、title? 1..SESSION_OPEN_TITLE_MAX、
+ * session.open 请求形状校验（§4.2，上限常量三件 + 目标形状）：groupId 非空且 ≤128 字符、
+ * targetNodeId 1..64、workspaceName 1..SESSION_OPEN_WORKSPACE_MAX、title? 1..SESSION_OPEN_TITLE_MAX、
  * target = { agentSlug: 1..64 } 或 { team: { members: 1..SESSION_OPEN_MEMBERS_MAX、恰一个
  * 队长、每项 name 1..64 非空 + isLeader 布尔 } }（两形态互斥，同场整包拒——沿
  * parseDelegationTask 的 team/agentSlug 互斥口径）。载荷原样透传（白名单校验不重建——
@@ -167,8 +180,8 @@ function parseOpenPayload(
   payload: unknown,
 ): { ok: true; groupId: string; targetNodeId: string; workspaceName: string; payload: Record<string, unknown> } | { ok: false; message: string } {
   if (!isRecord(payload)) return { ok: false, message: '载荷必须是对象' };
-  if (typeof payload.groupId !== 'string' || payload.groupId.length === 0) return { ok: false, message: 'groupId 缺失' };
-  const groupId: string = payload.groupId;
+  const groupId = boundedStr(payload.groupId, GROUP_ID_MAX);
+  if (groupId === null) return { ok: false, message: `groupId 缺失或超长（1-${GROUP_ID_MAX} 字符）` };
   const targetNodeId = boundedStr(payload.targetNodeId, TARGET_NODE_ID_MAX);
   if (targetNodeId === null) return { ok: false, message: `targetNodeId 缺失或超长（1-${TARGET_NODE_ID_MAX} 字符）` };
   const workspaceName = boundedStr(payload.workspaceName, SESSION_OPEN_WORKSPACE_MAX);
@@ -213,6 +226,24 @@ function resToOutcome(res: ResponseEnvelope): RpcOutcome {
   return res.ok
     ? { ok: true, payload: res.payload }
     : { ok: false, error: res.payload as RpcErrorPayload };
+}
+
+/** 事件投递的有界等待（干预三方法 §4.2）：sendTo 的回调要对端 socket 冲刷才回——所有者正慢速
+ *  接收时，intervene / answer 的 RPC 应答会被拖过客户端的请求超时（1.15 的 forward() 特意不与
+ *  sendTo 的冲刷耦合，本地落账的三方法同语义不耦合）。与 1.5 秒定时器 race：超时按已发送报
+ *  （信封已交给 socket 发送缓冲；行已落账 / 已置 answered，真正的送达由重连对账兜底——
+ *  intervene 的 pending 行等所有者 session.interventions 拉取，answer 的行等执行节点
+ *  session.intervene 幂等重投取答案）。1.15.0 的 studio 请求超时（events 90s / send·stop 75s）
+ *  恒高于本值。 */
+const SEND_DEADLINE_MS = 1500;
+function sendWithDeadline(registry: NodeRegistry, nodeId: string, env: EventEnvelope): Promise<'sent' | 'offline'> {
+  let clear: (() => void) | undefined;
+  const deadline = new Promise<'sent'>((resolve) => {
+    const timer = setTimeout(() => resolve('sent'), SEND_DEADLINE_MS);
+    timer.unref?.();
+    clear = () => clearTimeout(timer);
+  });
+  return Promise.race([registry.sendTo(nodeId, env), deadline]).finally(() => clear?.());
 }
 
 interface PendingSession {
@@ -461,6 +492,9 @@ export class SessionRouter {
     if (!parsed.ok) return { ok: false, error: err('bad_request', parsed.message) };
     const callerNodeId = ctx.nodeId;
     const { targetNodeId } = parsed;
+    // 自指早拒（M9）：对自己 open 不是合法拓扑（发起方与执行节点同节点——授权两源都会把它
+    // 判成自己的会话），形状层 bad_request 零转发，不等子节点建完一个奇怪的自会话。
+    if (targetNodeId === callerNodeId) return { ok: false, error: err('bad_request', '目标节点不能是调用方自己') };
     const group = this.db.prepare('SELECT id, mode, leader_node_id FROM groups WHERE id = ?').get(parsed.groupId) as
       | { id: string; mode: GroupMode; leader_node_id: string }
       | undefined;
@@ -481,36 +515,53 @@ export class SessionRouter {
     // 转发（sessionId 尚不存在，挂起项的日志键留空串）→ 成功应答：结算挂起项后在应答写出前
     // 落行（微任务，见类头注释第 4 条——INSERT 早于应答与任何节点的下一条消息）。
     const outcome = await this.forward(callerNodeId, targetNodeId, RPC.session.open, '', parsed.payload);
-    if (outcome.ok) this.recordOpenOwner(outcome.payload, group.id, parsed.workspaceName, callerNodeId, targetNodeId);
+    if (outcome.ok) {
+      const conflict = this.recordOpenOwner(outcome.payload, group.id, parsed.workspaceName, callerNodeId, targetNodeId);
+      if (conflict) return { ok: false, error: conflict }; // sessionId 被别人登记——调用方必须知道这场新建不可用
+    }
     return outcome;
   }
 
   /** 子节点成功应答后登记归属行（§4.2）：sessionId 从应答载荷取（hub 不改写应答——应答异形
    *  只跳过登记并 warn，此后该会话的 session.* 授权会拒绝，主节点重新发起即可）。同 sessionId
    *  重复登记（目标对两次 open 回了同一会话）保留首个所有者（INSERT OR IGNORE——所有权随
-   *  首建，不随重试易主）。 */
+   *  首建，不随重试易主）。撞车不静默：changes === 0 时读出旧行，owner / target / group 任一
+   *  不同 → 回 conflict 并 warn（目标回了一个已被别人登记的 sessionId——按成功回 ok 会让调用方
+   *  以为拿到的是自己的会话）；三者一致 → 照常 ok（幂等重放）。
+   *  返回 null = 登记成功或幂等一致；返回 RpcErrorPayload = conflict（由 handleOpen 换掉成功应答）。 */
   private recordOpenOwner(
     payload: unknown,
     groupId: string,
     workspaceName: string,
     ownerNodeId: string,
     targetNodeId: string,
-  ): void {
+  ): RpcErrorPayload | null {
     const sessionPayload = (payload as { session?: { sessionId?: unknown } } | null)?.session;
     const sessionId = isRecord(sessionPayload) ? boundedStr(sessionPayload.sessionId, SESSION_ID_MAX) : null;
     if (sessionId === null) {
       logger.warn('远端会话新建应答缺少合法 sessionId，未登记归属行', { ownerNodeId, targetNodeId });
-      return;
+      return null;
     }
     const res = this.db.prepare(`INSERT OR IGNORE INTO session_owners
       (session_id, group_id, workspace_name, owner_node_id, target_node_id, created_at)
       VALUES (?, ?, ?, ?, ?, ?)`)
       .run(sessionId, groupId, workspaceName, ownerNodeId, targetNodeId, Date.now());
     if (res.changes === 0) {
-      logger.info('远端会话归属行已存在，保留首个所有者', { sessionId, ownerNodeId, targetNodeId });
-    } else {
-      logger.info('远端会话归属已登记', { sessionId, ownerNodeId, targetNodeId });
+      const existing = this.db.prepare('SELECT group_id, owner_node_id, target_node_id FROM session_owners WHERE session_id = ?')
+        .get(sessionId) as { group_id: string; owner_node_id: string; target_node_id: string } | undefined;
+      const same = existing !== undefined
+        && existing.group_id === groupId
+        && existing.owner_node_id === ownerNodeId
+        && existing.target_node_id === targetNodeId;
+      if (!same) {
+        logger.warn('远端会话归属撞车：sessionId 已被登记给其他工作组 / 所有者', { sessionId, ownerNodeId, targetNodeId });
+        return err('conflict', '该 sessionId 已登记给其他工作组的会话归属，本次新建不可用');
+      }
+      logger.info('远端会话归属行已存在且归属一致，保留首个所有者', { sessionId, ownerNodeId, targetNodeId });
+      return null;
     }
+    logger.info('远端会话归属已登记', { sessionId, ownerNodeId, targetNodeId });
+    return null;
   }
 
   // ──────────────────────────────────────────────────────────────────────────
@@ -519,13 +570,16 @@ export class SessionRouter {
 
   /**
    * session.intervene RPC（§4.2 会话级人工请求上报，执行节点 → hub）：授权（会话锚，方向
-   * 相反——调用方须是该会话的执行节点，payload.ownerNodeId 须等于登记的发起方）→ 按
+   * 相反——调用方须是该会话的执行节点，payload.ownerNodeId 须等于登记的发起方）→ 所有者侧
+   * 版本门（所有者在线且 minor < 16 → node_unsupported 不落行不发事件——见类头注释第 5 条；
+   * 所有者离线不拦，落 pending 行等重连对账）→ 按
    * interventionId 分状态：不存在 → 插入 pending；同会话仍 pending → 幂等重投（事件照发——
    * 发的是库里已落账的那一行，与 session.interventions 的投影一致，重投载荷换了措辞不放大）；
    * 同会话已答 → accepted:false 带 answer（让子节点把答案补上，不走错误码）；其它终态
    *（cancelled / expired / superseded）→ intervention_stale（与任务干预路径同名，行不动、
    * 事件不发）；跨会话 → conflict。随后给所有者定向 session.intervention
-   * 事件——所有者在线 delivered:true、离线 delivered:false（行留在表里，等所有者重连经
+   * 事件（sendWithDeadline 有界等待，慢速接收不拖应答）——所有者在线 delivered:true、
+   * 离线 delivered:false（行留在表里，等所有者重连经
    * session.interventions 对账）。不挂起、不等子节点确认。
    */
   private async handleIntervene(ctx: GroupHandlerContext, payload: unknown): Promise<RpcOutcome> {
@@ -540,18 +594,44 @@ export class SessionRouter {
     }
     const anchor = this.interventionAnchor(sessionId, ctx.nodeId);
     if (!anchor || anchor.target_node_id !== ctx.nodeId || anchor.owner_node_id !== ownerNodeId) {
+      logger.warn('会话干预被拒：调用方不是该远端会话的执行节点，或 ownerNodeId 与登记的所有者不符', { method: RPC.session.intervene, callerNodeId: ctx.nodeId, sessionId });
       return { ok: false, error: err('forbidden', '仅该远端会话的执行节点可上报人工请求') };
     }
 
-    const existing = this.db.prepare('SELECT session_id, status, answer_json FROM session_interventions WHERE id = ?')
-      .get(intervention.interventionId) as { session_id: string; status: string; answer_json: string | null } | undefined;
+    // 所有者侧版本门（§5.3「任一侧 < 1.16 → 退回今天」；先例 delegations.handleIntervene 的
+    // originKnowsIntervention）：所有者在线且协议 minor < 16 → 不落行不发事件，回 node_unsupported——
+    // 1.15 的所有者没有 session.intervention 的 onEvent 分支、会整包忽略事件，hub 若照常落行回
+    // {accepted:true, delivered:true}，请求就被静默吞掉（子节点不会落降级里程碑，相对任务键路径
+    // 是回退）。message 照 targetGateError 的写法带对端版本与所需版本；ownerProtoVer = 所有者连接
+    // hello 上报的协议版本（排障用，非敏感）。所有者离线不拦——落 pending 行等重连对账
+    //（离线语义优先，与 task 干预的离线容忍一致）。
+    const ownerConn = this.registry.get(anchor.owner_node_id);
+    if (ownerConn) {
+      const requiredMinor = METHOD_REQUIRED_MINOR[RPC.session.intervene] ?? SESSION_RPC_REQUIRED_MINOR;
+      const ownerMinor = minorOf(ownerConn.peerProtoVer);
+      if (ownerMinor === null || ownerMinor < requiredMinor) {
+        logger.warn('会话干预被拒：所有者节点协议过旧', { method: RPC.session.intervene, callerNodeId: ctx.nodeId, sessionId, ownerProtoVer: ownerConn.peerProtoVer });
+        return { ok: false, error: err('node_unsupported', `所有者节点协议版本 ${ownerConn.peerProtoVer} 过低（需 1.${requiredMinor} 及以上），无法接收远端会话的人工请求`) };
+      }
+    }
+
+    const existing = this.db.prepare('SELECT session_id, status, answer_json, answered_by FROM session_interventions WHERE id = ?')
+      .get(intervention.interventionId) as { session_id: string; status: string; answer_json: string | null; answered_by: string | null } | undefined;
     if (existing !== undefined && existing.session_id !== sessionId) {
       return { ok: false, error: err('conflict', 'interventionId 已归属其他会话，不可跨会话复用') };
     }
     if (existing !== undefined && existing.status === 'answered') {
       // 同会话已答：答案随应答带回（子节点补上本地状态），事件不再发——答案就在这条 res 里。
+      // answeredBy（D5，双节点真机验收）：重连补答经本路径取答案，不带答复者的话子节点只能把它
+      // 记成 remote:hub——与 session.interventionAnswered 事件的 answeredBy 同义，随 answer 一并带回。
       const answer: InterventionAnswer = existing.answer_json !== null ? JSON.parse(existing.answer_json) as InterventionAnswer : {};
-      return { ok: true, payload: { accepted: false, delivered: false, disposition: 'answered', answer } };
+      return { ok: true, payload: {
+        accepted: false,
+        delivered: false,
+        disposition: 'answered',
+        answer,
+        ...(existing.answered_by !== null ? { answeredBy: existing.answered_by } : {}),
+      } };
     }
     if (existing !== undefined && existing.status !== 'pending') {
       // cancelled / expired / superseded 等终态行：重投无意义——与任务干预路径同名拒绝
@@ -593,7 +673,10 @@ export class SessionRouter {
         ...(stored.deadlineAt !== undefined ? { deadlineAt: stored.deadlineAt } : {}),
       };
     }
-    const sent = await this.registry.sendTo(anchor.owner_node_id, {
+    // 事件投递走有界等待（sendWithDeadline）：对端慢速接收时 sendTo 的冲刷回调不回来，
+    // 子节点的应答不能被拖过客户端超时——超时按已发送报（信封已在 socket 发送缓冲，
+    // pending 行照旧等所有者重连对账）。
+    const sent = await sendWithDeadline(this.registry, anchor.owner_node_id, {
       v: 1, kind: 'evt', method: EVT.sessionIntervention,
       payload: { sessionId, intervention: outbound } satisfies SessionInterventionEvent,
     });
@@ -610,7 +693,10 @@ export class SessionRouter {
     const sessionId = boundedStr(payload.sessionId, SESSION_ID_MAX);
     if (sessionId === null) return { ok: false, error: err('bad_request', `sessionId 缺失或超长（1-${SESSION_ID_MAX} 字符）`) };
     const anchor = this.interventionAnchor(sessionId, ctx.nodeId);
-    if (!anchor) return { ok: false, error: err('forbidden', '仅该远端会话的发起方或执行节点可拉取待决请求') };
+    if (!anchor) {
+      logger.warn('会话干预清单被拒：调用方不是该远端会话的发起方或执行节点，或任一方已退组', { method: RPC.session.interventions, callerNodeId: ctx.nodeId, sessionId });
+      return { ok: false, error: err('forbidden', '仅该远端会话的发起方或执行节点可拉取待决请求') };
+    }
     const rows = this.db.prepare(
       "SELECT * FROM session_interventions WHERE session_id = ? AND status = 'pending' ORDER BY created_at ASC, id ASC",
     ).all(sessionId) as SessionInterventionRow[];
@@ -636,6 +722,7 @@ export class SessionRouter {
     }
     const anchor = this.interventionAnchor(sessionId, ctx.nodeId);
     if (!anchor || anchor.owner_node_id !== ctx.nodeId) {
+      logger.warn('会话干预代答被拒：调用方不是该远端会话的登记所有者，或任一方已退组', { method: RPC.session.answer, callerNodeId: ctx.nodeId, sessionId });
       return { ok: false, error: err('forbidden', '仅该远端会话的发起方可代答') };
     }
     const now = Date.now();
@@ -648,7 +735,9 @@ export class SessionRouter {
       return { ok: true, payload: { disposition: 'stale', delivered: false } };
     }
     logger.info('会话干预已答复', { sessionId, interventionId, byNode: ctx.nodeId });
-    const sent = await this.registry.sendTo(anchor.target_node_id, {
+    // 事件投递走有界等待（同 intervene——慢速接收不拖应答；超时按已发送报，行已 answered、
+    // 执行节点重连经 session.intervene 幂等路径取答案）。
+    const sent = await sendWithDeadline(this.registry, anchor.target_node_id, {
       v: 1, kind: 'evt', method: EVT.sessionInterventionAnswered,
       payload: { sessionId, interventionId, answer, answeredBy: ctx.nodeId } satisfies SessionInterventionAnsweredEvent,
     });

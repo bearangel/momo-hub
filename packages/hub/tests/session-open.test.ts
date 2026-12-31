@@ -273,6 +273,53 @@ describe('session.open 转发与归属登记', () => {
     l.ws.close(); x.ws.close();
   });
 
+  it('open 应答缺 sessionId → 调用方照常拿到 ok:true（原样透传）但零归属行——此后该会话的 session.* 授权会拒绝、主节点重新发起即可（现状锁，§4.2 应答异形只跳过登记并 warn）', async () => {
+    const before = ownerRowCount();
+    const { l, w, groupId } = await setupLfGroup('open-noid');
+    const { fwd, res } = await callAwaitOpen(l, w, { groupId, targetNodeId: w.nodeId, workspaceName: 'ws-noid', target: { agentSlug: 'dev' } });
+    const malformed = { session: { title: '新会话', agents: [] } }; // session 对象在、sessionId 键缺
+    replyTarget(w, fwd, true, malformed);
+    const r = await res;
+    expect(r.kind === 'res' && r.ok).toBe(true);
+    expect(resPayload(r)).toEqual(malformed);
+    await settle();
+    expect(ownerRowCount()).toBe(before);
+    l.ws.close(); w.ws.close();
+  });
+
+  it('sessionId 撞车：目标回了一个已登记给其他工作组 / 所有者的 sessionId → 调用方拿 conflict、既有归属行原样保留；同 owner/target/group 重放同一 sessionId → 照常 ok（幂等一致）', async () => {
+    // 第一组：L1-W1 真实 open 全链落 'sess-collide' 的归属行
+    const a = await setupLfGroup('collide-a');
+    const first = await callAwaitOpen(a.l, a.w, { groupId: a.groupId, targetNodeId: a.w.nodeId, workspaceName: 'ws-a', target: { agentSlug: 'dev' } });
+    replyTarget(a.w, first.fwd, true, openRes('sess-collide'));
+    expectOk(await first.res);
+    const before = ownerRows('sess-collide');
+    expect(before).toHaveLength(1);
+
+    // 第二组：L2-W2，目标回同一个 sessionId → conflict（不覆盖首个所有者、调用方不误以为拿到会话）
+    const b = await setupLfGroup('collide-b');
+    const second = await callAwaitOpen(b.l, b.w, { groupId: b.groupId, targetNodeId: b.w.nodeId, workspaceName: 'ws-b', target: { agentSlug: 'dev' } });
+    replyTarget(b.w, second.fwd, true, openRes('sess-collide'));
+    const r = await second.res;
+    expect(r.kind === 'res' && !r.ok).toBe(true);
+    expect(errOf(r).code).toBe('conflict');
+    expect(ownerRows('sess-collide')).toEqual(before);
+
+    // 同组、同所有者、不同目标（W1 → x）：owner/group 相同但 target 不同 → 同样 conflict
+    const third = await callAwaitOpen(a.l, a.x, { groupId: a.groupId, targetNodeId: a.x.nodeId, workspaceName: 'ws-a2', target: { agentSlug: 'dev' } });
+    replyTarget(a.x, third.fwd, true, openRes('sess-collide'));
+    expect(errOf(await third.res).code).toBe('conflict');
+    expect(ownerRows('sess-collide')).toEqual(before);
+
+    // 幂等一致对照：同 owner / target / group 重放同一 sessionId → 照常 ok（保留首个所有者）
+    const replay = await callAwaitOpen(a.l, a.w, { groupId: a.groupId, targetNodeId: a.w.nodeId, workspaceName: 'ws-a', target: { agentSlug: 'dev' } });
+    replyTarget(a.w, replay.fwd, true, openRes('sess-collide'));
+    expectOk(await replay.res);
+    expect(ownerRows('sess-collide')).toEqual(before);
+    a.l.ws.close(); a.w.ws.close(); a.x.ws.close();
+    b.l.ws.close(); b.w.ws.close(); b.x.ws.close();
+  });
+
   it('组员 protoVer 1.15 → node_unsupported（message 含 1.15.0 与 1.16）且不转发（目标版本门：建会需 1.16 应答器）', async () => {
     const { l, w, x, groupId } = await setupLfGroup('open-old', '1.15.0');
     const stopAutoReject = autoRejectSessionReqs(w); // hub 若越过版本门，L 立刻拿到哨兵而不是 node_unsupported
@@ -374,15 +421,28 @@ describe('授权负向（归属源 + open 组长 / 成员闸）', () => {
 
   it('open 组长闸：非组长的组员 W 调 session.open → forbidden、零转发（组长判定是决定分支）', async () => {
     const { l, w, x, groupId } = await setupLfGroup('openleader');
-    const stopAutoReject = autoRejectSessionReqs(w);
-    const e = errOf(await callRpc(w, RPC.session.open, { groupId, targetNodeId: w.nodeId, workspaceName: 'ws-openleader', target: { agentSlug: 'dev' } }));
+    const stopAutoReject = autoRejectSessionReqs(x);
+    // 目标用另一名组员 x（自指目标会先撞 M9 的 bad_request——组长闸本条用自己的专测）
+    const e = errOf(await callRpc(w, RPC.session.open, { groupId, targetNodeId: x.nodeId, workspaceName: 'ws-openleader', target: { agentSlug: 'dev' } }));
     stopAutoReject();
     expect(e.code).toBe('forbidden');
     expect(e.message).toBe('仅组长（leader）可新建远端会话');
     await settle();
-    expect(sessionReqs(w)).toHaveLength(0);
     expect(sessionReqs(x)).toHaveLength(0);
     l.ws.close(); w.ws.close(); x.ws.close();
+  });
+
+  it('open 自指：组长对自己 open → bad_request「目标节点不能是调用方自己」、零转发（形状层早拒，先于组与角色判定）', async () => {
+    const { l, w, groupId } = await setupLfGroup('openself');
+    const stopAutoReject = autoRejectSessionReqs(w);
+    const e = errOf(await callRpc(l, RPC.session.open, { groupId, targetNodeId: l.nodeId, workspaceName: 'ws-openself', target: { agentSlug: 'dev' } }));
+    stopAutoReject();
+    expect(e.code).toBe('bad_request');
+    expect(e.message).toBe('目标节点不能是调用方自己');
+    await settle();
+    expect(sessionReqs(w)).toHaveLength(0);
+    expect(ownerRows('sess-openself')).toHaveLength(0);
+    l.ws.close(); w.ws.close();
   });
 
   it('open 成员闸：组长发起但 targetNodeId 不在该组（已连接的组外节点 y）→ forbidden、零转发（双方 isMember 是决定分支）', async () => {
@@ -443,6 +503,7 @@ describe('session.open 形状校验', () => {
       { name: 'target 缺失', payload: { ...base } },
       { name: 'target 非对象', payload: { ...base, target: 'dev' } },
       { name: 'groupId 缺失', payload: { targetNodeId: w.nodeId, workspaceName: 'ws', target: { agentSlug: 'dev' } } },
+      { name: 'groupId 129 字符', payload: { ...base, groupId: 'g'.repeat(129), target: { agentSlug: 'dev' } } },
       { name: 'targetNodeId 缺失', payload: { groupId, workspaceName: 'ws', target: { agentSlug: 'dev' } } },
       { name: 'targetNodeId 超长（65）', payload: { ...base, targetNodeId: 'n'.repeat(65), target: { agentSlug: 'dev' } } },
       { name: '载荷缺省', payload: undefined },

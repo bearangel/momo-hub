@@ -7,8 +7,9 @@
 // 仍为 15——它是步 1 三方法的门槛）+ SessionOpenTarget / SessionOpenReq/Res、
 // SessionInterveneReq/Res、SessionInterventionsReq/Res、SessionAnswerReq/Res + 线上上限
 // 三常量（SESSION_OPEN_TITLE 200 / SESSION_OPEN_WORKSPACE 255 / SESSION_OPEN_MEMBERS 8）+
-// EVT 增 session.intervention / session.interventionAnswered 两事件（载荷接口随 hub
-// 实现任务落 events.ts）+ InterventionAnswer 增可选 scope?（四粒度代答
+// EVT 增 session.intervention / session.interventionAnswered 两事件（载荷接口落
+// 在 hub 侧 packages/hub/src/session.ts 的 SessionInterventionEvent /
+// SessionInterventionAnsweredEvent 导出——studio 镜像按名对齐）+ InterventionAnswer 增可选 scope?（四粒度代答
 // once/session/workspace/forever，旧端缺省不带键按 'session' 处理）+ GroupMember 增
 // 可选 allowsView?（「允许本组查看」开关投影，仅在线成员、未上报省略键）。除四个新
 // 方法门槛外全部为可选字段/新增成员（旧节点对未知方法回 unsupported_method 可读降级），

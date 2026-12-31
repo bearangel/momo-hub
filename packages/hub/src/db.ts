@@ -128,6 +128,11 @@ const MIGRATIONS: readonly string[] = [
   // 只能按归属行对账——清单必须活得过 hub 重启，不走内存态）。两表与
   // delegation_interventions 一致：无外键、不级联——组解散不动这两张表（授权每次复核
   // 组成员关系，退组后自然 forbidden）。
+  // idx_delegations_session（1.15 既有缺口的收口，0.7.9 未发版并入同一迁移块——
+  // 已按 v11 建过库的开发环境靠 IF NOT EXISTS 幂等补上）：delegations.session_id 是
+  // session.send/stop/events 与干预锚两源授权 SQL 的第一过滤键，此前全表扫
+  //（0.7.8 起的账本源 SQL 都依赖它）；委派行按任务增长，无索引时每次会话请求
+  // 都是 O(全部委派)。
   `CREATE TABLE IF NOT EXISTS session_owners (
    session_id TEXT PRIMARY KEY, group_id TEXT NOT NULL, workspace_name TEXT NOT NULL,
    owner_node_id TEXT NOT NULL, target_node_id TEXT NOT NULL, created_at INTEGER NOT NULL
@@ -138,7 +143,8 @@ const MIGRATIONS: readonly string[] = [
    payload_json TEXT NOT NULL, answer_json TEXT, answered_by TEXT, answered_at INTEGER,
    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
  );
- CREATE INDEX IF NOT EXISTS idx_session_interventions_session ON session_interventions(session_id, status)`,
+ CREATE INDEX IF NOT EXISTS idx_session_interventions_session ON session_interventions(session_id, status);
+ CREATE INDEX IF NOT EXISTS idx_delegations_session ON delegations(session_id)`,
 ];
 
 export function openHubDatabase(dataDir: string): Database.Database {

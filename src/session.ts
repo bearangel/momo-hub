@@ -84,12 +84,14 @@ export interface SessionOpenReq extends SessionFromNode { groupId: string; targe
 export interface SessionOpenRes { session: { sessionId: string; title: string; agents: SessionRemoteAgent[] } }
 /** 组员（会话执行节点）→ hub：会话级人工请求上报（hub 落账并给所有者发 session.intervention 事件，不挂起）。 */
 export interface SessionInterveneReq { groupId: string; ownerNodeId: string; sessionId: string; intervention: InterventionRequest }
-/** 幂等三态应答：accepted=false 且 disposition='answered' 表示同 id 已有答案（随 answer 带回）。 */
-export interface SessionInterveneRes { accepted: boolean; delivered: boolean; disposition?: 'answered'; answer?: InterventionAnswer }
-/** 组长 → hub（本地对账，不转发）：该会话仍 pending 的请求清单（重连补账用）。 */
+/** 幂等三态应答：accepted=false 且 disposition='answered' 表示同 id 已有答案（随 answer 带回；
+ *  answeredBy = 答复者节点 id——重连补答经 session.intervene 取答案时与 answer 一并带回，与
+ *  session.interventionAnswered 事件的 answeredBy 同义（实时路径事件本就带）；旧 hub 缺省不带键）。 */
+export interface SessionInterveneRes { accepted: boolean; delivered: boolean; disposition?: 'answered'; answer?: InterventionAnswer; answeredBy?: string }
+/** 会话所有者（登记的发起方；转移组长后旧所有者仍可调）→ hub（本地对账，不转发）：该会话仍 pending 的请求清单（重连补账用）。 */
 export interface SessionInterventionsReq { groupId: string; sessionId: string }
 export interface SessionInterventionsRes { interventions: InterventionRecord[] }
-/** 组长 → hub（本地落账 first-wins）→ 事件 session.interventionAnswered 给执行节点。 */
+/** 会话所有者（登记的发起方；转移组长后旧所有者仍可调）→ hub（本地落账 first-wins）→ 事件 session.interventionAnswered 给执行节点。 */
 export interface SessionAnswerReq { groupId: string; targetNodeId: string; sessionId: string; interventionId: string; answer: InterventionAnswer }
 /** first-wins 应答：stale = 该请求已被答过（0 行更新）；delivered=false 表示执行节点离线，行已落账待其对账。 */
 export interface SessionAnswerRes { disposition: 'answered' | 'stale'; delivered: boolean }

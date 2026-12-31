@@ -199,9 +199,11 @@ export interface InterventionRequest {
   deadlineAt?: number;
 }
 
-/** 干预账本行（delegation_interventions 投影 / task.interventions 对账响应项）：
+/** 干预账本行（delegation_interventions / session_interventions 投影 /
+ *  task.interventions · session.interventions 对账响应项）：
  *  request 段 + 状态与答复留痕；answer/answeredBy/answeredAt 仅 status=answered
- *  时在场（pending 行不带键）。 */
+ *  时在场（pending 行不带键）。session_interventions 行无 run_no/delegation_id 专属列，
+ *  runNo 随内容字段存 payload_json、投影时合并还原（hub 侧 toSessionInterventionRecord）。 */
 export interface InterventionRecord extends InterventionRequest {
   status: InterventionStatus;
   answer?: InterventionAnswer;

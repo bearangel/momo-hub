@@ -238,7 +238,7 @@ describe('task.delegate 全链', () => {
 
   it('无 agentSlug → assigned 载荷不含该键（wire 精确性）', async () => {
     const { leader, target, groupId } = await setupGroup('delns');
-    const taskId = await delegateOk(leader, delegateReq(groupId, target.nodeId, { workspaceName: 'ws-ns' }));
+    await delegateOk(leader, delegateReq(groupId, target.nodeId, { workspaceName: 'ws-ns' }));
     const assigned = await target.next((e) => e.kind === 'evt' && e.method === EVT.taskAssigned);
     expect((assigned.payload as { task: Record<string, unknown> }).task).toEqual({
       title: '修登录 bug', prompt: '请修复登录失败问题',
@@ -669,7 +669,7 @@ describe('task.report wire 矩阵', () => {
     const tCancel = await delegateOk(leader, delegateReq(groupId, target.nodeId, { workspaceName: 'ws-d3' }));
     await callRpc(leader, RPC.task.cancel, { taskId: tCancel });
 
-    for (const [name, taskId] of [['done', tDone], ['failed', tFailed], ['cancelled', tCancel]] as const) {
+    for (const [, taskId] of [['done', tDone], ['failed', tFailed], ['cancelled', tCancel]] as const) {
       report(target.ws, taskId, { status: 'running' });
       report(target.ws, taskId, { status: 'done' });
       report(target.ws, taskId, { status: 'failed', reason: 'x' });
@@ -1522,6 +1522,14 @@ describe('db v10 schema（任务生命周期 v2）', () => {
     const plan = db.prepare('EXPLAIN QUERY PLAN SELECT id FROM delegation_interventions WHERE delegation_id = ? AND status = ?')
       .all('task-v10-x', 'pending') as Array<{ detail: string }>;
     expect(plan.some((p) => p.detail.includes('idx_delegation_interventions_delegation'))).toBe(true);
+  });
+
+  it('idx_delegations_session 在场（1.16.0 迁移块收口 1.15 既有缺口）：session.* 两源授权与干预锚的第一过滤键走它（EXPLAIN QUERY PLAN）', () => {
+    const idx = db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_delegations_session'").get();
+    expect(idx).toBeDefined();
+    const plan = db.prepare('EXPLAIN QUERY PLAN SELECT task_id FROM delegations WHERE session_id = ? AND target_node_id = ?')
+      .all('sess-any', 'node-any') as Array<{ detail: string }>;
+    expect(plan.some((p) => p.detail.includes('idx_delegations_session'))).toBe(true);
   });
 
   it('行映射：旧行 run_no NULL → runNo=1；显式 run_no=3 与 submitted_at/accepted_at 经 task.list 透传', async () => {

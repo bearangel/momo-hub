@@ -42,7 +42,7 @@ export const EVT = {
   // （载荷 { sessionId, intervention }，镜像自子节点 session.intervene 上报）、
   // session.interventionAnswered 定向→执行节点（载荷 { sessionId, interventionId,
   // answer, answeredBy }，所有者代答后 first-wins 落账的回执）；此处只登记事件名
-  // （studio 镜像按名对齐）——两个事件的载荷形状见 hub 实现导出的
+  // ——两个事件的载荷形状见 hub 实现导出的
   // SessionInterventionEvent / SessionInterventionAnsweredEvent（packages/hub/src/session.ts）。
   sessionIntervention: 'session.intervention',
   sessionInterventionAnswered: 'session.interventionAnswered',

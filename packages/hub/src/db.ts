@@ -119,8 +119,9 @@ const MIGRATIONS: readonly string[] = [
    CREATE INDEX IF NOT EXISTS idx_delegation_interventions_delegation
      ON delegation_interventions(delegation_id, status)`,
   // v11（1.16.0 远端会话步 2「请求转发」+ 步 3「直接新建」，spec momo-studio
-  // docs/specs/2026-12-30-remote-session-step2-step3-design.md §4.1 SQL（设计稿为
-  // 新库一次性执行的草图；IF NOT EXISTS 按本仓迁移惯例补齐——每次重放容忍，与
+  // docs/specs/2026-12-30-remote-session-step2-step3-design.md §4.1 SQL；本块是 MIGRATIONS
+  // 第 13 条、对应 schema_version 13——「v11」沿用 spec 的块号习惯，与 schema_version 不同名。
+  // 设计稿为新库一次性执行的草图；IF NOT EXISTS 按本仓迁移惯例补齐——每次重放容忍，与
   // v9/v10 的 CREATE 同形，resources-ownership 的 v7 仿真重放依赖它）：
   // session_owners = 直接新建远端会话的归属锚（session.open 成功后登记「会话所有者 =
   // 发起方」——与步 1 的委派账本同语义，hub 重启不丢、session.* 两源授权的第二源）；
@@ -129,7 +130,9 @@ const MIGRATIONS: readonly string[] = [
   // delegation_interventions 一致：无外键、不级联——组解散不动这两张表（授权每次复核
   // 组成员关系，退组后自然 forbidden）。
   // idx_delegations_session（1.15 既有缺口的收口，0.7.9 未发版并入同一迁移块——
-  // 已按 v11 建过库的开发环境靠 IF NOT EXISTS 幂等补上）：delegations.session_id 是
+  // 注意对本块不幂等：迁移执行器只跑 current..末条，已应用过本块的开发库（schema_version
+  // 已到 13）重开不会重放，索引仍缺——这类开发库需删 hub.db 重建或手动 CREATE INDEX；
+  // 生产 0.7.8 → 0.7.9 只执行本块、索引随之建成）：delegations.session_id 是
   // session.send/stop/events 与干预锚两源授权 SQL 的第一过滤键，此前全表扫
   //（0.7.8 起的账本源 SQL 都依赖它）；委派行按任务增长，无索引时每次会话请求
   // 都是 O(全部委派)。

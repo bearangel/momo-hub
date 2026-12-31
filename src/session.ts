@@ -86,7 +86,8 @@ export interface SessionOpenRes { session: { sessionId: string; title: string; a
 export interface SessionInterveneReq { groupId: string; ownerNodeId: string; sessionId: string; intervention: InterventionRequest }
 /** 幂等三态应答：accepted=false 且 disposition='answered' 表示同 id 已有答案（随 answer 带回；
  *  answeredBy = 答复者节点 id——重连补答经 session.intervene 取答案时与 answer 一并带回，与
- *  session.interventionAnswered 事件的 answeredBy 同义（实时路径事件本就带）；旧 hub 缺省不带键）。 */
+ *  session.interventionAnswered 事件的 answeredBy 同义（实时路径事件本就带）；旧 hub 缺省不带键。
+ *  studio 镜像 hub/session-wire.ts 的 SessionInterveneRes 需同步加可选字段 answeredBy?（两仓镜像逐字纪律）。 */
 export interface SessionInterveneRes { accepted: boolean; delivered: boolean; disposition?: 'answered'; answer?: InterventionAnswer; answeredBy?: string }
 /** 会话所有者（登记的发起方；转移组长后旧所有者仍可调）→ hub（本地对账，不转发）：该会话仍 pending 的请求清单（重连补账用）。 */
 export interface SessionInterventionsReq { groupId: string; sessionId: string }

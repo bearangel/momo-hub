@@ -36,9 +36,10 @@
 //    session.intervention 事件，落了行回 delivered:true 也只会被旧所有者整包忽略、请求被静默吞掉；
 //    所有者离线不拦——落 pending 行等重连对账，与 task 干预的离线容忍同语义）。
 // 6) 日志（§5.6）：授权失败 / 目标版本不足 / 超时 / 离线结算各一条 warn，字段只带 method /
-//    callerNodeId / targetNodeId / sessionId（目标版本不足那条另带 targetProtoVer——目标连接 hello
-//    上报的协议版本，非敏感）——不带正文与事件载荷；成功路径不记（归属行登记记 info，同
-//    delegations「干预已落行」先例）。
+//    callerNodeId / targetNodeId / sessionId（目标版本不足那条另带 targetProtoVer、intervene 的
+//    所有者版本门那条另带 ownerProtoVer——都是连接 hello 上报的协议版本，非敏感）；干预三方法
+//    的 forbidden 拒绝各一条 warn，字段恰 method / callerNodeId / sessionId（不带载荷）——
+//    不带正文与事件载荷；成功路径不记（归属行登记记 info，同 delegations「干预已落行」先例）。
 import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import {
@@ -95,8 +96,9 @@ const AUTHORIZED_SQL = `
  *  参数依次为 sessionId、调用方 nodeId、调用方 nodeId（两支各绑定一遍）。
  *  同会话可能命中多行（同一 sessionId 挂了多条委派 / 又有归属行）——LIMIT 1 必须配
  *  ORDER BY created_at, anchor_id 才取行确定（anchor_id 各支取表内主键：task_id / session_id，
- *  两支内部唯一；同毫秒跨支撞 id 时归属表行按字典序在前——anchor_id 以 'sess-' 起头恒大于
- *  UUID 的十六进制首字符，与「归属行先建」的建行顺序一致）。 */
+ *  两支内部唯一；同毫秒撞 created_at 时按 anchor_id 字典序取行——生产侧两者都是 UUID，
+ *  先后取决于具体 id 的字典序，关键是取行成为数据（created_at + id）的确定函数，
+ *  不再由 UNION 的分支顺序决定）。 */
 const INTERVENTION_ANCHOR_SQL = `
   SELECT group_id, owner_node_id, target_node_id FROM (
     SELECT d.group_id AS group_id, d.by_node_id AS owner_node_id, d.target_node_id AS target_node_id,
@@ -270,7 +272,7 @@ export interface SessionRouterOpts {
 // ────────────────────────────────────────────────────────────────────────────
 
 /** session.intervention 事件载荷（协议包只登记了事件名；载荷接口按本实现落在 hub 侧，
- *  studio 镜像按名对齐——协议包 src/* 本任务不动，见任务约束）。 */
+ *  studio 侧目前自行声明载荷类型）。 */
 export interface SessionInterventionEvent { sessionId: string; intervention: InterventionRequest }
 
 /** session.interventionAnswered 事件载荷（同上：所有者代答后 first-wins 落账的回执）。 */
@@ -554,8 +556,8 @@ export class SessionRouter {
         && existing.owner_node_id === ownerNodeId
         && existing.target_node_id === targetNodeId;
       if (!same) {
-        logger.warn('远端会话归属撞车：sessionId 已被登记给其他工作组 / 所有者', { sessionId, ownerNodeId, targetNodeId });
-        return err('conflict', '该 sessionId 已登记给其他工作组的会话归属，本次新建不可用');
+        logger.warn('远端会话归属撞车：sessionId 已被登记给其他节点 / 工作组', { sessionId, ownerNodeId, targetNodeId });
+        return err('conflict', '该 sessionId 已登记给其他节点 / 工作组，本次新建不可用');
       }
       logger.info('远端会话归属行已存在且归属一致，保留首个所有者', { sessionId, ownerNodeId, targetNodeId });
       return null;
@@ -624,6 +626,8 @@ export class SessionRouter {
       // 同会话已答：答案随应答带回（子节点补上本地状态），事件不再发——答案就在这条 res 里。
       // answeredBy（D5，双节点真机验收）：重连补答经本路径取答案，不带答复者的话子节点只能把它
       // 记成 remote:hub——与 session.interventionAnswered 事件的 answeredBy 同义，随 answer 一并带回。
+      // 协议 SessionInterveneRes 已加可选字段 answeredBy?——studio 镜像 hub/session-wire.ts
+      // 需同步加该可选字段（两仓镜像逐字纪律，studio 侧修复波做）。
       const answer: InterventionAnswer = existing.answer_json !== null ? JSON.parse(existing.answer_json) as InterventionAnswer : {};
       return { ok: true, payload: {
         accepted: false,
